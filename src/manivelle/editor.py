@@ -26,6 +26,8 @@ _CONTROL_KEYS = {
     0x7F: Key("backspace"),
     0x08: Key("backspace"),
     0x0A: Key("newline"),
+    0x0B: Key("kill_line"),  # emacs ctrl+k
+    0x19: Key("yank"),  # emacs ctrl+y
 }
 _SS3_KEYS = {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}
 _CSI_KEYS = {  # letter-final CSI sequences
@@ -38,6 +40,22 @@ _CSI_KEYS = {  # letter-final CSI sequences
 }
 _CSI_TILDE_KEYS = {b"1": "home", b"2": "insert", b"3": "delete", b"4": "end"}
 _ALT_KEYS = {0x62: "word_left", 0x66: "word_right", 0x64: "delete_word", 0x7F: "delete_word"}
+
+# ctrl+arrows: the CSI parameter is "<row>;<mod><letter>", e.g. 1;5A for ctrl+up.
+# Modifiers >=5 are a ctrl press (1=no mod, 2=shift, 3=alt, 5=ctrl).
+_MOD_CTRLED = 5
+
+
+def _modifier(params: bytes) -> str:
+    """Classify the modifier field of a CSI parameter, e.g. b"1;5" -> "ctrl"."""
+    if b";" not in params:
+        return ""
+    try:
+        modifier = int(params.split(b";")[1])
+    except ValueError:
+        return ""
+    return "ctrl" if modifier >= _MOD_CTRLED else ""
+
 
 _PASTE_START = b"\x1b[200~"
 _PASTE_END = b"\x1b[201~"
@@ -98,8 +116,10 @@ class KeyParser:
             return self._parse_paste(i)
         if final == 0x7E:
             return [Key(_CSI_TILDE_KEYS.get(params, "ignore"))], i + 1
-        if (name := _CSI_KEYS.get((bytes([final]), b""))) is not None:
-            return [Key(name)], i + 1
+        letter = bytes([final])
+        if (name := _CSI_KEYS.get((letter, b""))) is not None:
+            modifier = _modifier(params)
+            return [Key(f"ctrl_{name}" if modifier == "ctrl" else name)], i + 1
         return [Key("ignore")], i + 1
 
     def _parse_paste(self, i: int) -> tuple[list[Key], int]:
@@ -130,22 +150,57 @@ class Editor:
         self.lines: list[str] = [""]
         self.row = 0
         self.col = 0
+        self._yank: list[str] = []  # emacs kill ring, most recent first
+        # Lines past MAX_LINES, oldest-first: kept whole, shown collapsed.
+        self._overflow: list[str] = []
 
     @property
     def text(self) -> str:
         return "\n".join(self.lines)
 
+    @property
+    def visible_rows(self) -> list[str]:
+        """Lines to render, with overflow collapsed to a single marker row."""
+        marker = [f"[{len(self._overflow)} more lines above… ↑]"] if self._overflow else []
+        return [*marker, *self.lines]
+
+    @property
+    def has_overflow(self) -> bool:
+        return bool(self._overflow)
+
+    def _pull_overflow(self) -> None:
+        """Move the most recent overflow line back into view at row 0."""
+        # No _cap() here: lines was already within the cap, and re-stashing
+        # would immediately push the pulled line back out of view.
+        self.lines.insert(0, self._overflow.pop())
+
+    def _push_overflow(self) -> None:
+        """Move the top visible line back into overflow (from row 0)."""
+        self._overflow.append(self.lines.pop(0))
+        self.row = 0
+        self.col = 0
+
     def reset(self) -> None:
         self.lines = [""]
         self.row = self.col = 0
+        self._overflow = []
 
     def _cap(self) -> None:
-        if len(self.lines) > self.MAX_LINES:
-            excess = len(self.lines) - self.MAX_LINES
+        """Bound the buffer to MAX_LINES by stashing older lines in _overflow.
+
+        _overflow is oldest-first, so repeated stashes and pulls never lose
+        or reorder lines. Nothing is dropped here: the full buffer survives
+        for display, editing, and submit.
+        """
+        excess = len(self.lines) - self.MAX_LINES
+        if excess > 0:
+            self._overflow = [*self._overflow, *self.lines[:excess]]  # oldest-first
             del self.lines[:excess]
             self.row = max(0, self.row - excess)
 
     def insert(self, text: str) -> None:
+        # Overflow is NOT merged here: inserting at the cursor must not
+        # resurrect hidden lines into the middle of the buffer.
         for i, part in enumerate(text.split("\n")):
             if i > 0:
                 self.newline()
@@ -231,3 +286,52 @@ class Editor:
 
     def end(self) -> None:
         self.col = len(self.lines[self.row])
+
+    # -- emacs kill/yank ------------------------------------------------------
+
+    def kill_line(self) -> None:
+        """Cut from the cursor to the end of the line onto the kill ring.
+
+        Unlike emacs we only kill within the line: a multi-line prompt keeps
+        its line structure rather than collapsing lines on a partial kill.
+        """
+        line = self.lines[self.row]
+        if self.col >= len(line):
+            return
+        killed = line[self.col :]
+        self.lines[self.row] = line[: self.col]
+        self._yank.insert(0, killed)
+
+    def yank(self) -> None:
+        """Insert the most recently killed text."""
+        if self._yank:
+            self.insert(self._yank[0])
+
+    # -- ctrl+arrow word movement ---------------------------------------------
+
+    def word_left_hard(self) -> None:
+        """Move one word left, treating punctuation as part of the word."""
+        col = self.col
+        while col > 0 and self._is_word(self.lines[self.row][col - 1]):
+            col -= 1
+        self.col = col
+
+    def word_right_hard(self) -> None:
+        """Move one word right, treating punctuation as part of the word."""
+        line = self.lines[self.row]
+        col = self.col
+        while col < len(line) and self._is_word(line[col]):
+            col += 1
+        self.col = col
+
+    def move_up_line(self) -> None:
+        if self.row == 0 and self._overflow:
+            self._pull_overflow()  # pull one overflow line back into view
+            return
+        self.move(-1, 0)
+
+    def move_down_line(self) -> None:
+        if self.row == len(self.lines) - 1 and self._overflow:
+            self._push_overflow()  # hand the top line back to overflow
+            return
+        self.move(1, 0)
