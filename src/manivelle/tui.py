@@ -234,8 +234,17 @@ _EDITOR_ACTIONS: dict[str, str] = {
     "word_right": "word_right",
     "home": "home",
     "end": "end",
+    "kill_line": "kill_line",
+    "yank": "yank",
 }
 _ARROW_MOVES: dict[str, tuple[int, int]] = {"up": (-1, 0), "down": (1, 0), "left": (0, -1), "right": (0, 1)}
+# ctrl+left/right jump by word; ctrl+up/down move a whole line (emacs-style).
+_CTRL_ARROW_ACTIONS: dict[str, str] = {
+    "ctrl_left": "word_left_hard",
+    "ctrl_right": "word_right_hard",
+    "ctrl_up": "move_up_line",
+    "ctrl_down": "move_down_line",
+}
 
 
 async def fullscreen_repl(agent: Agent) -> None:
@@ -283,7 +292,7 @@ async def fullscreen_repl(agent: Agent) -> None:
                 editor_cursor_col = min(3 + wp + max(0, editor.col - start), cols - 1)
         block.append(f"{DIM}╰{'─' * (cols - 2)}╯{RESET}")
         hint = (
-            "enter send · ctrl+j newline · ctrl+c clear/interrupt · ctrl+d quit"
+            "enter send · ctrl+j newline · ctrl+k/y cut-paste · ctrl+c clear/interrupt · ctrl+d quit"
             if phase == "input"
             else "working… ctrl+c interrupts · you can keep typing"
         )
@@ -384,7 +393,8 @@ async def fullscreen_repl(agent: Agent) -> None:
             case _:
                 if (move := _ARROW_MOVES.get(key.name)) is not None:
                     editor.move(*move)
-                elif action := _EDITOR_ACTIONS.get(key.name):
+                elif action := _EDITOR_ACTIONS.get(key.name) or _CTRL_ARROW_ACTIONS.get(key.name):
+                    editor._yank.clear()  # any edit invalidates the kill ring
                     getattr(editor, action)()
 
     def submit() -> None:

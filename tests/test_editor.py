@@ -135,3 +135,93 @@ def test_truncate_to_width() -> None:
     assert _width(truncate_to_width("hello world", 5)) == 5
     styled = "\x1b[31mhello world\x1b[0m"
     assert _width(truncate_to_width(styled, 5)) == 5
+
+
+def test_parser_ctrl_k_and_ctrl_y() -> None:
+    parser = KeyParser()
+    keys = parser.feed(b"\x0b\x19")
+    assert [k.name for k in keys] == ["kill_line", "yank"]
+
+
+def test_parser_ctrl_arrow_modifiers() -> None:
+    """ctrl+arrows carry a >=5 modifier; they must not collapse into plain arrows."""
+    parser = KeyParser()
+    keys = parser.feed(b"\x1b[1;5D\x1b[1;5C\x1b[1;5A\x1b[1;5B")
+    assert [k.name for k in keys] == ["ctrl_left", "ctrl_right", "ctrl_up", "ctrl_down"]
+
+
+def test_parser_plain_arrows_have_no_modifier() -> None:
+    parser = KeyParser()
+    keys = parser.feed(b"\x1b[D\x1b[C")
+    assert [k.name for k in keys] == ["left", "right"]
+
+
+def test_parser_shift_arrow_stays_unmodified() -> None:
+    parser = KeyParser()
+    keys = parser.feed(b"\x1b[1;2B")
+    assert [k.name for k in keys] == ["down"]
+
+
+def test_editor_kill_line_and_yank() -> None:
+    editor = Editor()
+    editor.insert("hello world")
+    editor.home()
+    editor.insert("XY ")
+    editor.end()
+    assert editor.text == "XY hello world"
+    editor.col = 3
+    editor.kill_line()
+    assert editor.text == "XY "
+    editor.yank()
+    assert editor.text == "XY hello world"
+
+
+def test_editor_kill_ring_is_lifo() -> None:
+    editor = Editor()
+    editor.insert("ab")
+    editor.col = 1
+    editor.kill_line()  # kills "b"
+    editor.insert("c")
+    editor.col = 1
+    editor.kill_line()  # kills "c"
+    editor.yank()
+    assert editor.text == "ac"  # most recent kill first
+
+
+def test_editor_kill_at_end_is_noop() -> None:
+    editor = Editor()
+    editor.insert("abc")
+    editor.end()
+    editor.kill_line()
+    assert editor.text == "abc"
+    editor.yank()
+    assert editor.text == "abc"  # nothing was killed
+
+
+def test_editor_word_hard_differs_from_soft_mid_word() -> None:
+    """hard movement stops at punctuation; soft skips it and jumps a whole word."""
+    editor = Editor()
+    editor.insert("foo.bar")
+    editor.col = 3  # on the "."
+    editor.word_right_hard()
+    assert editor.col == 3  # "." is not a word char: no movement
+    soft = Editor()
+    soft.insert("foo.bar")
+    soft.col = 3
+    soft.word_right()
+    assert soft.col == 7  # soft skips the punctuation and lands on the next word
+
+
+def test_editor_move_up_and_down_line() -> None:
+    editor = Editor()
+    editor.insert("first")
+    editor.newline()
+    editor.insert("second")
+    assert editor.row == 1
+    editor.home()
+    editor.move_up_line()
+    assert (editor.row, editor.col) == (0, 0)
+    editor.end()
+    assert editor.col == len("first")  # 5
+    editor.move_down_line()
+    assert (editor.row, editor.col) == (1, 5)  # column clamped to line length
