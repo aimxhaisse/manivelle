@@ -51,10 +51,19 @@ class ToolCallDelta:
 
 @dataclass(slots=True)
 class Usage:
-    """Token counts reported by the provider for one request."""
+    """Token counts reported by the provider for one request.
+
+    `prompt_tokens` is the request's total input size as the provider sees it.
+    Cache fields are optional and endpoint-dependent: some endpoints include
+    cached tokens inside `prompt_tokens` and report them again in
+    `prompt_tokens_details`, others report cache *savings* separately. Both are
+    kept so callers can pick the semantics they need (see Agent._record_usage).
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_prompt_tokens: int | None = None  # cached tokens, as an extra field
+    reported_cache_tokens: int | None = None  # cache tokens as reported, whatever the convention
 
 
 @dataclass(slots=True)
