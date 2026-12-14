@@ -269,6 +269,64 @@ def test_screen_add_bounds_memory() -> None:
     assert screen.lines[-1] == str(MAX_BODY_LINES + 49)
 
 
+# -- overflow: paste content is kept whole, only its display collapses --------
+
+
+def test_editor_cap_stashes_overflow_instead_of_dropping() -> None:
+    editor = Editor()
+    editor.insert("\n".join(f"line{i}" for i in range(20)))
+    assert len(editor.lines) == Editor.MAX_LINES
+    assert editor.has_overflow
+    assert editor._overflow + editor.lines == [f"line{i}" for i in range(20)]  # nothing lost, in order
+
+
+def test_visible_rows_collapse_overflow_to_marker() -> None:
+    editor = Editor()
+    editor.insert("\n".join(f"line{i}" for i in range(20)))
+    rows = editor.visible_rows
+    assert len(rows) == Editor.MAX_LINES + 1
+    assert "more lines above" in rows[0]
+    assert "12" in rows[0]  # marker names the hidden line count
+    assert rows[-1] == "line19"
+
+
+def test_overflow_refuses_to_swallow_fresh_inserts() -> None:
+    """Inserting after an overflow must not resurrect hidden lines at the top."""
+    editor = Editor()
+    editor.insert("\n".join(f"line{i}" for i in range(20)))
+    editor.insert("fresh")  # cursor is at the end of the last visible line
+    assert editor.text.splitlines()[-1].endswith("fresh")
+    assert "line0" not in editor.text  # not resurrected into the visible buffer
+    assert editor._overflow == [f"line{i}" for i in range(12)]  # hidden lines untouched
+    assert editor.lines == [f"line{i}" for i in range(12, 19)] + ["line19fresh"]
+
+
+def test_move_up_line_pulls_overflow_into_view() -> None:
+    editor = Editor()
+    editor.insert("\n".join(f"line{i}" for i in range(20)))
+    while editor.row > 0:  # walk up to the top row
+        editor.move_up_line()
+    editor.move_up_line()  # at row 0 with overflow: pull the most recent hidden line
+    assert editor.lines[0] == "line11"
+    assert editor._overflow + editor.lines == [f"line{i}" for i in range(20)]  # nothing lost
+    editor.move_up_line()  # pull line10: the view grows by one line
+    assert editor.lines[0] == "line10"
+    assert editor._overflow + editor.lines == [f"line{i}" for i in range(20)]  # still whole
+    editor.move_down_line()  # walk back down without losing anything
+    while editor.row < len(editor.lines) - 1:
+        editor.move_down_line()
+    assert editor._overflow + editor.lines == [f"line{i}" for i in range(20)]
+
+
+def test_reset_clears_overflow() -> None:
+    editor = Editor()
+    editor.insert("x\n" * 20)
+    assert editor.has_overflow
+    editor.reset()
+    assert not editor.has_overflow
+    assert editor.text == ""
+
+
 # -- gap between tool output and the model's reply ---------------------------
 
 

@@ -338,23 +338,35 @@ async def fullscreen_repl(agent: Agent) -> None:
         frame = Spinner.FRAMES[int(asyncio.get_running_loop().time() / SPINNER_FRAME_SECONDS) % len(Spinner.FRAMES)]
         return f"{ACCENT}{frame}{RESET}"
 
-    def editor_block(rows: int) -> list[str]:
+    def editor_block(box_rows: int) -> list[str]:
         nonlocal editor_cursor_col
         cols = shutil.get_terminal_size().columns
         block = [f"{DIM}╭{'─' * (cols - 2)}╮{RESET}"]
-        for i, line in enumerate(editor.lines):
-            prefix = f"{BOLD}{PROMPT}❯{RESET} " if i == 0 else f"{DIM}  {RESET}"
+        # Overflow rows are display-only (a collapsed marker); the cursor only
+        # ever lives on a real editor row, i.e. visible_rows index - len(lines).
+        shown_rows = editor.visible_rows
+        has_marker = editor.has_overflow
+        for i, line in enumerate(shown_rows):
+            if i == 0 and has_marker:
+                # Overflow marker row: dimmed, truncated, never holds the cursor.
+                shown = truncate_to_width(line, max(0, cols - BOX_CHROME - 2))
+                pad = max(0, cols - BOX_CHROME - 2 - _width(shown))
+                block.append(f"{DIM}│{RESET} {DIM}{shown}{' ' * pad}{DIM}│{RESET}")
+                continue
+            # Index within the real buffer lines (marker row shifts it by one).
+            j = i - 1 if has_marker else i
+            prefix = f"{BOLD}{PROMPT}❯{RESET} " if j == 0 else f"{DIM}  {RESET}"
             wp = _width(prefix)
             budget = max(0, cols - BOX_CHROME - wp)
             # Long lines scroll horizontally around the cursor instead of
             # truncating at the start (which would freeze the visible edit).
             start = 0
-            if i == editor.row and len(line) > budget:
+            if j == editor.row and len(line) > budget:
                 start = max(0, min(editor.col, len(line)) - budget + 1)
             shown = line[start : start + budget]
             pad = max(0, cols - BOX_CHROME - wp - _width(shown))
             block.append(f"{DIM}│{RESET} {prefix}{shown}{' ' * pad}{DIM}│{RESET}")
-            if i == editor.row:
+            if j == editor.row:
                 editor_cursor_col = min(3 + wp + max(0, editor.col - start), cols - 1)
         block.append(f"{DIM}╰{'─' * (cols - 2)}╯{RESET}")
         hint = (
@@ -363,7 +375,7 @@ async def fullscreen_repl(agent: Agent) -> None:
             else "working… ctrl+c interrupts · you can keep typing"
         )
         block.append(f"{DIM}{truncate_to_width(hint, cols)}{RESET}")  # must not wrap
-        return block[-(rows - 4) :] if rows > 5 else block
+        return block[-(box_rows - 4) :] if box_rows > 5 else block
 
     def render() -> None:
         nonlocal scroll_offset
@@ -451,13 +463,23 @@ async def fullscreen_repl(agent: Agent) -> None:
             status = ""
             flush_current(screen)  # never leave a half-streamed line floating
 
+    def _insert_paste(text: str) -> None:
+        """Insert a paste verbatim; the full text is kept even past MAX_LINES.
+
+        Trailing newlines are dropped so a paste at end-of-line does not push
+        the cursor onto a fresh line. Overflowing lines are stashed in the
+        editor's overflow and shown as a collapsed marker (see visible_rows);
+        the buffer itself is never truncated.
+        """
+        editor.insert(text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n"))
+
     def handle_key(key: Key) -> None:
         nonlocal turn_task, scroll_offset
         match key.name:
             case "text":
                 editor.insert(key.text)
             case "paste":
-                editor.insert(key.text.replace("\r\n", "\n").replace("\r", "\n"))
+                _insert_paste(key.text)
             case "newline":
                 editor.newline()
             case "submit":
@@ -469,10 +491,10 @@ async def fullscreen_repl(agent: Agent) -> None:
             case "cancel":
                 if turn_task is not None:
                     turn_task.cancel()
-                elif editor.text.strip():
+                elif editor.text.strip() or editor.has_overflow:
                     editor.reset()
             case "quit":
-                if not editor.text.strip():
+                if not editor.text.strip() and not editor.has_overflow:
                     submissions.put_nowait(None)
             case _:
                 if (move := _ARROW_MOVES.get(key.name)) is not None:
@@ -482,7 +504,10 @@ async def fullscreen_repl(agent: Agent) -> None:
                     getattr(editor, action)()
 
     def submit() -> None:
-        text = editor.text.strip()
+        # The full buffer goes to the model, overflow rows included; only the
+        # display collapses them.
+        nonlocal scroll_offset
+        text = ("\n".join(editor._overflow + editor.lines)).strip()
         if text:
             editor.reset()
             scroll_offset = 0  # a new message always starts at the tail
