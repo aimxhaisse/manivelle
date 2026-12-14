@@ -50,6 +50,8 @@ BOX_CHROME = 3  # │ + space + … + │ columns consumed by the editor box fra
 
 HELP = """/help    show this help
 /tools   list registered tools
+/stats   token and throughput stats for this session
+/nocache hide the cached-token share in the status bar
 /new     start a fresh session
 /exit    quit (also Ctrl-D)"""
 
@@ -99,6 +101,10 @@ class Screen:
         self.formatter = formatter
 
     def add(self, line: str) -> None:
+        # Anything committed while a half-streamed line is pending would land
+        # AFTER it in render() (which draws current last), splitting the
+        # transcript: commands at the top, talk at the bottom. Commit first.
+        flush_current(self)
         self.lines.append(line)
         del self.lines[:-MAX_BODY_LINES]  # bound memory
 
@@ -114,11 +120,27 @@ def flush_current(screen: Screen) -> None:
 
     A reply not ending in newline would otherwise stay in screen.current and
     render() draws it after ALL committed lines — making it float below later
-    content (commands, next turns) and wreck the spacing.
+    content (commands, next turns) and wreck the spacing. Screen.add() calls
+    this so ordering is preserved by construction.
     """
     if screen.current:
-        screen.add(screen.current)
+        screen.lines.append(screen.current)
         screen.current = ""
+
+
+def separate_from_output(screen: Screen, pending: bool) -> bool:
+    """Emit one blank line after tool output, once per reply.
+
+    Tool results end flush against the model's next prose, so a reply that
+    follows command output reads as a continuation of it. The flag is returned
+    so the caller clears it: subsequent deltas in the same reply must not add
+    more separators.
+    """
+    if not pending:
+        return False
+    flush_current(screen)  # commit any half-streamed line before the gap
+    screen.add("")
+    return True
 
 
 def repair_interrupted(agent: Agent) -> None:
@@ -136,6 +158,19 @@ def _fmt_tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
+def _fmt_rate(rate: float) -> str:
+    return f"{rate:.0f}" if rate >= 10 else f"{rate:.1f}"
+
+
+def _fmt_seconds(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds * 1000:.0f}ms"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, rest = divmod(int(seconds), 60)
+    return f"{minutes}m{rest:02d}s"
+
+
 def ctx_meter(agent: Agent) -> str:
     """A 10-cell block meter for context usage: ▰▰▰▱▱▱▱▱▱▱ 30%."""
     if not agent.context_window:
@@ -147,13 +182,24 @@ def ctx_meter(agent: Agent) -> str:
     return f"{DIM}ctx{RESET} {bar} {DIM}{100 * frac:.0f}%{RESET}"
 
 
-def stats_line(agent: Agent) -> str:
+def rate_stats(agent: Agent) -> list[str]:
+    """Throughput pieces for the status bar: last request, then session average."""
     s = agent.stats
-    return (
-        f"{ACCENT}↑{RESET} {_fmt_tokens(s.prompt_tokens)} sent"
-        f" · {OK}↓{RESET} {_fmt_tokens(s.completion_tokens)} recv"
-        f" · {ctx_meter(agent)} · turn {s.turns} · {s.tool_calls} tools"
-    )
+    if not s.request_seconds:
+        return []
+    return [
+        f"{DIM}last{RESET} {_fmt_rate(s.request_in_tps)}↑/{_fmt_rate(s.request_out_tps)}↓ tok/s",
+        f"{DIM}avg{RESET} {_fmt_rate(s.avg_in_tps)}↑/{_fmt_rate(s.avg_out_tps)}↓ tok/s",
+    ]
+
+
+def stats_line(agent: Agent, *, cache: bool = True) -> str:
+    """One-line summary of the run: tokens, throughput, context, turns, tools.
+
+    The sent-token piece carries its cached share (unless `cache` is off), so
+    the input total is never mistaken for freshly-tokenized work.
+    """
+    return " · ".join(status_pieces(agent, cache=cache))
 
 
 def build_bar(left: str, pieces: list[str], spinner: str, cols: int) -> str:
@@ -181,15 +227,24 @@ def git_branch(cwd: Path) -> str:
         return ""
 
 
-def status_pieces(agent: Agent) -> list[str]:
+def status_pieces(agent: Agent, *, cache: bool = True) -> list[str]:
     s = agent.stats
-    return [
+    pieces = [
         f"{ACCENT}↑{RESET} {_fmt_tokens(s.prompt_tokens)} sent",
+        *(
+            [f"{DIM}({100 * s.cached_tokens / s.prompt_tokens:.0f}% cached){RESET}"]
+            if cache and s.prompt_tokens and s.cached_tokens
+            else []
+        ),
         f"{OK}↓{RESET} {_fmt_tokens(s.completion_tokens)} recv",
+        *rate_stats(agent),
         ctx_meter(agent),
         f"turn {s.turns}",
         f"{s.tool_calls} tools",
     ]
+    if s.elapsed:
+        pieces.append(_fmt_seconds(s.elapsed))
+    return pieces
 
 
 # ------------------------------------------------------------ event styling
@@ -215,8 +270,17 @@ def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
     elif command == "/tools":
         for name, tool in agent.tools.items():
             add(f"  {DIM}{name}{RESET}: {tool.description}")
+    elif command == "/nocache":
+        agent.show_cache_share = not agent.show_cache_share
+        state = "shown" if agent.show_cache_share else "hidden"
+        add(f"  {DIM}cached-token share {state}{RESET}")
+    elif command == "/stats":
+        add(f"  {DIM}session stats{RESET}")
+        for line in stats_line(agent, cache=True).split(" · "):
+            add(f"  {DIM}·{RESET} {line}")
     elif command == "/new":
         agent.session = Session.create(agent.cwd / ".manivelle" / "sessions")
+        agent.stats.reset()  # fresh conversation: fresh counters and rates
         add(f"{DIM}new session: {agent.session.path}{RESET}")
     else:
         add(f"unknown command {command}; try /help")
@@ -254,8 +318,10 @@ async def fullscreen_repl(agent: Agent) -> None:
     status = ""  # non-empty -> show spinner frame in the bar
     branch = git_branch(agent.cwd)
     phase = "input"  # "input" | "chat"
+    after_tool_output = False  # True once a tool result landed; gap the next reply
     turn_task: asyncio.Task[None] | None = None
     editor_cursor_col = 5  # updated by editor_block for the cursor row
+    scroll_offset = 0  # body rows scrolled up from the bottom (0 = follow tail)
     submissions: asyncio.Queue[str | None] = asyncio.Queue()
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
@@ -300,6 +366,7 @@ async def fullscreen_repl(agent: Agent) -> None:
         return block[-(rows - 4) :] if rows > 5 else block
 
     def render() -> None:
+        nonlocal scroll_offset
         cols, rows = shutil.get_terminal_size()  # terminal_size is (columns, lines)
         block = editor_block(rows)
         body_h = max(0, rows - 1 - len(block))
@@ -307,8 +374,16 @@ async def fullscreen_repl(agent: Agent) -> None:
         visible: list[str] = []
         for line in body:
             visible.extend(wrap_line(line, cols))
-        visible = visible[-body_h:]  # keep the bottom; older content scrolls off
-        visible += [""] * (body_h - len(visible))  # pad so the box stays pinned
+        # New content always extends the buffer; clamp the offset so a stale
+        # scroll never shows rows that no longer exist (or hides new ones).
+        max_offset = max(0, len(visible) - body_h)
+        scroll_offset = min(scroll_offset, max_offset)
+        end = len(visible) - scroll_offset
+        window = visible[max(0, end - body_h) : end]
+        visible = [*window, *[""] * (body_h - len(window))]  # pad so the box stays pinned
+        # A one-line scroll indicator when the body is scrolled up.
+        if scroll_offset > 0:
+            visible[0] = f"{DIM}↑ {scroll_offset} line(s) above — wheel up to see more{RESET}"
 
         def out(line: str) -> str:
             # \033[K erases from the cursor: on a full-width line the cursor
@@ -317,7 +392,7 @@ async def fullscreen_repl(agent: Agent) -> None:
 
         # Row 1: status bar. Then body. Then editor box (pinned to bottom).
         # \r\n separators: raw mode disables ONLCR, so a bare \n keeps column.
-        bar = build_bar(title_left(), status_pieces(agent), spinner_frame(), cols)
+        bar = build_bar(title_left(), status_pieces(agent, cache=agent.show_cache_share), spinner_frame(), cols)
         frame = [f"\033[H{out(bar)}"]
         frame.extend(out(line) for line in visible)
         frame.extend(out(line) for line in block)
@@ -333,9 +408,11 @@ async def fullscreen_repl(agent: Agent) -> None:
         sys.stdout.flush()
 
     def handle_event(event: object) -> None:
-        nonlocal status
+        nonlocal status, after_tool_output
         status = ""
         if isinstance(event, TextDelta):
+            if separate_from_output(screen, after_tool_output):
+                after_tool_output = False
             screen.append_text(event.text)
         elif isinstance(event, ToolStarted):
             arguments = ", ".join(f"{k}={v!r}" for k, v in event.call.parsed.items())
@@ -343,9 +420,11 @@ async def fullscreen_repl(agent: Agent) -> None:
         elif isinstance(event, ToolFinished):
             tone = ERR if is_error_result(event.result) else OK
             screen.add(f"  {tone}✓{RESET} {DIM}{result_preview(event.result)}{RESET}")
+            after_tool_output = True  # the reply after this result needs a gap
         elif isinstance(event, Compacted):
             screen.add(f"  {WARN}…{RESET} {DIM}context compacted ({len(event.summary)}-char summary){RESET}")
         elif isinstance(event, TurnDone):
+            after_tool_output = False  # a turn never ends with a pending gap
             flush_current(screen)
             # Normalize turn endings: drop the model's trailing blank lines,
             # then add exactly one separator.
@@ -356,12 +435,13 @@ async def fullscreen_repl(agent: Agent) -> None:
             screen.add(f"  {ERR}✗ {event.message}{RESET}")
 
     async def run_turn(text: str) -> None:
-        nonlocal status
+        nonlocal status, after_tool_output
         status = "thinking"
         try:
             async for event in agent.chat(text):
                 handle_event(event)
         except asyncio.CancelledError:
+            after_tool_output = False  # no pending gap survives an interrupt
             repair_interrupted(agent)
             flush_current(screen)
             screen.add(f"{DIM}(interrupted){RESET}")
@@ -372,7 +452,7 @@ async def fullscreen_repl(agent: Agent) -> None:
             flush_current(screen)  # never leave a half-streamed line floating
 
     def handle_key(key: Key) -> None:
-        nonlocal turn_task
+        nonlocal turn_task, scroll_offset
         match key.name:
             case "text":
                 editor.insert(key.text)
@@ -382,6 +462,10 @@ async def fullscreen_repl(agent: Agent) -> None:
                 editor.newline()
             case "submit":
                 submit()
+            case "scroll_up":
+                scroll_offset += 1  # wheel up: look further back
+            case "scroll_down":
+                scroll_offset = max(0, scroll_offset - 1)  # wheel down: back toward the tail
             case "cancel":
                 if turn_task is not None:
                     turn_task.cancel()
@@ -401,6 +485,7 @@ async def fullscreen_repl(agent: Agent) -> None:
         text = editor.text.strip()
         if text:
             editor.reset()
+            scroll_offset = 0  # a new message always starts at the tail
             submissions.put_nowait(text)
 
     def on_stdin() -> None:
@@ -428,7 +513,7 @@ async def fullscreen_repl(agent: Agent) -> None:
         screen.add(f"  {DIM}╰{'─' * width}╯{RESET}")
         screen.add(f"  {DIM}model {agent.provider.model} · {agent.provider.base_url}{RESET}")
         screen.add(f"  {DIM}session {agent.session.path.name} · {agent.cwd}{RESET}")
-        screen.add(f"  {DIM}/help  /tools  /new  /exit{RESET}")
+        screen.add(f"  {DIM}/help  /tools  /stats  /new  /exit{RESET}")
         screen.add("")
 
     async def main_loop() -> None:
@@ -457,7 +542,8 @@ async def fullscreen_repl(agent: Agent) -> None:
             branch = git_branch(agent.cwd)  # the agent may have committed
 
     loop = asyncio.get_running_loop()
-    sys.stdout.write("\033[?1049h\033[2J\033[?2004h")  # alt screen + bracketed paste
+    # alt screen + bracketed paste + X10 mouse reporting (wheel scrolls the body)
+    sys.stdout.write("\033[?1049h\033[2J\033[?2004h\033[?1000h\033[?1006h")
     tty.setraw(fd)
     loop.add_reader(fd, on_stdin)
     ticker = asyncio.create_task(tick())
@@ -470,5 +556,5 @@ async def fullscreen_repl(agent: Agent) -> None:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         with suppress(asyncio.CancelledError):
             await ticker
-        sys.stdout.write("\033[?25h\033[?2004l\033[?1049l")
+        sys.stdout.write("\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[?1049l")
         sys.stdout.flush()

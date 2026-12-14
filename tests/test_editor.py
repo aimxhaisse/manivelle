@@ -225,3 +225,113 @@ def test_editor_move_up_and_down_line() -> None:
     assert editor.col == len("first")  # 5
     editor.move_down_line()
     assert (editor.row, editor.col) == (1, 5)  # column clamped to line length
+
+
+def test_committed_lines_keep_stream_order() -> None:
+    """Tool events must not jump below a half-streamed line.
+
+    render() draws screen.current last, so committing without flushing first
+    put every later line under the pending prose: commands at the top, talk at
+    the bottom, no continuous stream.
+    """
+    from manivelle.tui import Screen
+
+    screen = Screen()
+    screen.append_text("Let me check")  # no trailing newline -> stays current
+    screen.add("  ⚙ bash")
+    screen.add("  ✓ ok")
+    screen.append_text("Now reading it")
+    screen.add("  ⚙ read")
+
+    assert screen.lines == ["Let me check", "  ⚙ bash", "  ✓ ok", "Now reading it", "  ⚙ read"]
+    assert screen.current == ""
+
+
+def test_flush_current_appends_without_recursing() -> None:
+    from manivelle.tui import Screen, flush_current
+
+    screen = Screen()
+    screen.append_text("partial")
+    flush_current(screen)
+    assert screen.lines == ["partial"]
+    assert screen.current == ""
+    flush_current(screen)  # idempotent
+    assert screen.lines == ["partial"]
+
+
+def test_screen_add_bounds_memory() -> None:
+    from manivelle.tui import MAX_BODY_LINES, Screen
+
+    screen = Screen()
+    for i in range(MAX_BODY_LINES + 50):
+        screen.add(str(i))
+    assert len(screen.lines) == MAX_BODY_LINES
+    assert screen.lines[-1] == str(MAX_BODY_LINES + 49)
+
+
+# -- gap between tool output and the model's reply ---------------------------
+
+
+def test_blank_line_separates_tool_output_from_reply() -> None:
+    """A reply following command output gets exactly one blank line first."""
+    from manivelle.tui import Screen, separate_from_output
+
+    screen = Screen()
+    screen.add("  ⚙ bash")
+    screen.add("  ✓ ok")
+    assert separate_from_output(screen, True) is True
+    screen.append_text("All green.\n")
+    assert screen.lines == ["  ⚙ bash", "  ✓ ok", "", "All green."]
+    assert separate_from_output(screen, False) is False  # once per reply, not per delta
+
+
+def test_gap_flag_does_not_leak_across_turns() -> None:
+    """A turn ending on tool output must not gap the NEXT turn's first prose."""
+    from manivelle.tui import Screen, separate_from_output
+
+    screen = Screen()
+    screen.add("  ✓ ok")
+    # Turn ends without prose (TurnDone clears the pending gap), user asks again,
+    # model replies: no stale blank line may appear.
+    screen.add("❯ again")
+    screen.add("")
+    assert separate_from_output(screen, False) is False
+    screen.append_text("Hi.\n")
+    assert screen.lines[-1] == "Hi."
+
+
+# -- mouse wheel scrolling ----------------------------------------------------
+
+
+def test_parser_x10_mouse_wheel() -> None:
+    parser = KeyParser()
+    assert parser.feed(b"\x1b[M") == []  # incomplete report waits
+    assert parser.feed(bytes([64, 5, 12])) == [Key("scroll_up")]
+    assert parser.feed(b"\x1b[M" + bytes([65, 5, 12])) == [Key("scroll_down")]
+
+
+def test_parser_x10_mouse_wheel_with_modifiers() -> None:
+    parser = KeyParser()
+    for cb in (64 + 4, 64 + 8, 64 + 16):  # shift/alt/ctrl + wheel
+        assert parser.feed(b"\x1b[M" + bytes([cb, 1, 1])) == [Key("scroll_up")]
+    assert parser.feed(b"\x1b[M" + bytes([65 + 28, 1, 1])) == [Key("scroll_down")]
+
+
+def test_parser_sgr_mouse_wheel() -> None:
+    parser = KeyParser()
+    assert parser.feed(b"\x1b[<64;10;5M") == [Key("scroll_up")]
+    assert parser.feed(b"\x1b[<65;10;5M") == [Key("scroll_down")]
+    assert parser.feed(b"\x1b[<64;10;5m") == [Key("ignore")]  # release: no double-scroll
+
+
+def test_parser_mouse_clicks_ignored() -> None:
+    parser = KeyParser()
+    assert parser.feed(b"\x1b[<0;10;5M") == [Key("ignore")]  # SGR left click
+    assert parser.feed(b"\x1b[M\x00\x05\x0c") == [Key("ignore")]  # X10 click
+    assert parser.feed(b"\x1b[M\x20\x05\x0c") == [Key("ignore")]  # X10 drag
+
+
+def test_parser_mouse_does_not_break_text() -> None:
+    parser = KeyParser()
+    keys = parser.feed(b"hi\r\x1b[A\x1b[<64;1;1M")
+    assert [k.name for k in keys] == ["text", "text", "submit", "up", "scroll_up"]

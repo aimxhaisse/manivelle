@@ -92,6 +92,11 @@ class KeyParser:
         buf = self._buf
         if len(buf) == 1:
             return [], 0  # lone ESC: wait, could be alt+key
+        if buf[1] == 0x5B and len(buf) > 2 and buf[2] == 0x4D:
+            # X10 mouse report: ESC [ M <cb> <cx> <cy> — 3 raw bytes after M.
+            if len(buf) < 6:
+                return [], 0
+            return [self._parse_mouse(bytes(buf[3:6]))], 6
         if buf[1] in (0x0D, 0x0A):
             return [Key("newline")], 2  # alt+enter
         if buf[1] == 0x5B:
@@ -101,6 +106,24 @@ class KeyParser:
                 return [], 0
             return [Key(_SS3_KEYS.get(bytes([buf[2]]), "ignore"))], 3
         return [Key(_ALT_KEYS.get(buf[1], "ignore"))], 2
+
+    @staticmethod
+    def _parse_mouse(data: bytes) -> Key:
+        """Decode the 3 payload bytes of an ESC[M X10 mouse report.
+
+        cb = button | modifier bits (shift=4, alt=8, ctrl=16); cx/cy are
+        1-based col/row. Wheel up/down are buttons 64/65. Clicks and drags
+        are ignored: the TUI has no mouse interaction beyond scrolling.
+        """
+        cb = data[0]
+        if cb & 0b0010_0000:  # bit 5 is never set on wheel events
+            return Key("ignore")
+        button = (cb & 0b0100_0000) | (cb & 0b0000_0001)  # strip modifiers
+        if button == 64:
+            return Key("scroll_up")
+        if button == 65:
+            return Key("scroll_down")
+        return Key("ignore")
 
     def _parse_csi(self) -> tuple[list[Key], int]:
         buf = self._buf
@@ -114,6 +137,21 @@ class KeyParser:
             return [], i + 1  # malformed: skip
         if params == b"200" and final == 0x7E:
             return self._parse_paste(i)
+        if final == 0x4D:
+            # SGR mouse report (mode 1006): ESC[<btn;col;rowM or ESC[<btn;col;rowm
+            # (lowercase m = release). Wheel: btn 64 up / 65 down.
+            if params.startswith(b"<"):
+                parts = params[1:].split(b";")
+                if len(parts) == 3:
+                    try:
+                        btn = int(parts[0])
+                    except ValueError:
+                        return [Key("ignore")], i + 1
+                    if btn == 64:
+                        return [Key("scroll_up")], i + 1
+                    if btn == 65:
+                        return [Key("scroll_down")], i + 1
+            return [Key("ignore")], i + 1
         if final == 0x7E:
             return [Key(_CSI_TILDE_KEYS.get(params, "ignore"))], i + 1
         letter = bytes([final])
@@ -151,56 +189,22 @@ class Editor:
         self.row = 0
         self.col = 0
         self._yank: list[str] = []  # emacs kill ring, most recent first
-        # Lines past MAX_LINES, oldest-first: kept whole, shown collapsed.
-        self._overflow: list[str] = []
 
     @property
     def text(self) -> str:
         return "\n".join(self.lines)
 
-    @property
-    def visible_rows(self) -> list[str]:
-        """Lines to render, with overflow collapsed to a single marker row."""
-        marker = [f"[{len(self._overflow)} more lines above… ↑]"] if self._overflow else []
-        return [*marker, *self.lines]
-
-    @property
-    def has_overflow(self) -> bool:
-        return bool(self._overflow)
-
-    def _pull_overflow(self) -> None:
-        """Move the most recent overflow line back into view at row 0."""
-        # No _cap() here: lines was already within the cap, and re-stashing
-        # would immediately push the pulled line back out of view.
-        self.lines.insert(0, self._overflow.pop())
-
-    def _push_overflow(self) -> None:
-        """Move the top visible line back into overflow (from row 0)."""
-        self._overflow.append(self.lines.pop(0))
-        self.row = 0
-        self.col = 0
-
     def reset(self) -> None:
         self.lines = [""]
         self.row = self.col = 0
-        self._overflow = []
 
     def _cap(self) -> None:
-        """Bound the buffer to MAX_LINES by stashing older lines in _overflow.
-
-        _overflow is oldest-first, so repeated stashes and pulls never lose
-        or reorder lines. Nothing is dropped here: the full buffer survives
-        for display, editing, and submit.
-        """
-        excess = len(self.lines) - self.MAX_LINES
-        if excess > 0:
-            self._overflow = [*self._overflow, *self.lines[:excess]]  # oldest-first
+        if len(self.lines) > self.MAX_LINES:
+            excess = len(self.lines) - self.MAX_LINES
             del self.lines[:excess]
             self.row = max(0, self.row - excess)
 
     def insert(self, text: str) -> None:
-        # Overflow is NOT merged here: inserting at the cursor must not
-        # resurrect hidden lines into the middle of the buffer.
         for i, part in enumerate(text.split("\n")):
             if i > 0:
                 self.newline()
@@ -325,13 +329,7 @@ class Editor:
         self.col = col
 
     def move_up_line(self) -> None:
-        if self.row == 0 and self._overflow:
-            self._pull_overflow()  # pull one overflow line back into view
-            return
         self.move(-1, 0)
 
     def move_down_line(self) -> None:
-        if self.row == len(self.lines) - 1 and self._overflow:
-            self._push_overflow()  # hand the top line back to overflow
-            return
         self.move(1, 0)
