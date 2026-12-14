@@ -67,11 +67,17 @@ class OpenAIProvider:
 def _parse_chunk(chunk: dict[str, Any]) -> list[Delta]:
     """Convert one SSE chunk into zero or more deltas (text first, then tool-call fragments)."""
     if usage := chunk.get("usage"):
+        details = usage.get("prompt_tokens_details") or {}
+        cached = details.get("cached_tokens")
+        if cached is None:
+            cached = usage.get("prompt_cache_hit_tokens")  # OpenRouter's other spelling
         return [
             Delta(
                 usage=Usage(
                     prompt_tokens=usage.get("prompt_tokens", 0),
                     completion_tokens=usage.get("completion_tokens", 0),
+                    cached_prompt_tokens=usage.get("cached_prompt_tokens"),
+                    reported_cache_tokens=cached,
                 )
             )
         ]
