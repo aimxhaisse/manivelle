@@ -1,0 +1,169 @@
+"""End-to-end test of the agent loop with a fake provider (no network)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from manivelle import (
+    Agent,
+    Delta,
+    Session,
+    TextDelta,
+    ToolBlocked,
+    ToolCall,
+    ToolFinished,
+    ToolStarted,
+    TurnDone,
+)
+from manivelle.tools import Tool, ToolContext
+from manivelle.types import Compacted, Usage
+from pydantic import BaseModel, Field
+
+
+class EchoArgs(BaseModel):
+    text: str = Field(description="Text to echo.")
+
+
+class Echo(Tool[EchoArgs]):
+    args_model = EchoArgs
+    description = "Echo text back."
+
+    async def run(self, args: EchoArgs, ctx: ToolContext) -> str:
+        return f"echo: {args.text}"
+
+
+class FakeProvider:
+    """Yields a scripted sequence of deltas, one list per model request."""
+
+    def __init__(self, script: list[list[Delta]]) -> None:
+        self.script = script
+        self.requests: list[list[dict[str, Any]]] = []
+
+    async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+        self.requests.append(messages)
+        for delta in self.script.pop(0):
+            yield delta
+
+
+def make_agent(tmp: Path, provider: FakeProvider, **kwargs: Any) -> Agent:
+    session = Session.create(tmp)
+    return Agent(provider, cwd=tmp, session=session, tools=[Echo()], **kwargs)
+
+
+def collect(agent: Agent, text: str) -> list[Any]:
+    async def run() -> list[Any]:
+        return [event async for event in agent.chat(text)]
+
+    return asyncio.run(run())
+
+
+def test_text_only_turn(tmp_path: Path) -> None:
+    provider = FakeProvider([[Delta(text="hello "), Delta(text="world")]])
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "hi")
+    assert [e for e in events if isinstance(e, TextDelta)] == [TextDelta("hello "), TextDelta("world")]
+    assert isinstance(events[-1], TurnDone)
+    roles = [m["role"] for m in agent.session.messages()]
+    assert roles == ["user", "assistant"]
+
+
+def test_tool_call_round_trip(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [
+            [
+                Delta(text="let me echo"),
+                _tc(0, "c1", "echo", '{"te'),
+                _tc(0, None, None, 'xt": "hey"}'),
+            ],
+            [Delta(text="done")],
+        ]
+    )
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "go")
+    assert isinstance(events[1], ToolStarted) and events[1].call.name == "echo"
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.result == "echo: hey"  # streamed arguments reassembled + validated
+    messages = agent.session.messages()
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert messages[2]["tool_call_id"] == "c1"
+    # Second request carried the tool result back to the model.
+    assert provider.requests[1][-1]["role"] == "tool"
+
+
+def _tc(index: int, id: str | None, name: str | None, arguments: str | None) -> Delta:
+    from manivelle.types import ToolCallDelta
+
+    return Delta(tool_call=ToolCallDelta(index=index, id=id, name=name, arguments=arguments))
+
+
+def test_unknown_tool_returns_error_message(tmp_path: Path) -> None:
+    provider = FakeProvider([[_tc(0, "c1", "nope", "{}")], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "go")
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.result.startswith("Error: unknown tool")
+
+
+def test_plugin_hooks_block_and_observe(tmp_path: Path) -> None:
+    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "x"}')], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+
+    async def blocker(call: ToolCall) -> str | None:
+        raise ToolBlocked("nope")
+
+    seen: list[tuple[str, str]] = []
+
+    async def observer(call: ToolCall, result: str) -> None:
+        seen.append((call.name, result))
+
+    agent.on("tool_call", blocker)
+    agent.on("tool_result", observer)
+    events = collect(agent, "go")
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.result == "Blocked by policy: nope"
+    assert seen == []  # blocked calls skip tool_result hooks
+
+
+def test_usage_stats(tmp_path: Path) -> None:
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=100, completion_tokens=20))]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    assert agent.stats.prompt_tokens == 100
+    assert agent.stats.completion_tokens == 20
+    assert agent.stats.context_tokens == 100
+    assert agent.stats.turns == 1
+
+
+def test_auto_compact(tmp_path: Path) -> None:
+    # Turn 1: a tool exchange. Turn 2: context is "full", so compaction kicks in
+    # before the next request (summary call, then the real answer).
+    provider = FakeProvider(
+        [
+            [_tc(0, "c1", "echo", '{"text": "a"}')],
+            [Delta(text="ok")],
+            [Delta(text="Summary: user demoed echo.")],
+            [Delta(text="continued")],
+        ]
+    )
+    agent = make_agent(tmp_path, provider, context_window=10_000, compact_at=0.5, compact_keep=2)
+    collect(agent, "go")
+    agent.stats.context_tokens = 9_000  # pretend the context grew past the threshold (5_000)
+    events = collect(agent, "again")
+    assert any(isinstance(e, Compacted) for e in events)
+    assert any(e.message.get("role") == "summary" for e in agent.session.chain())
+    # The next model request starts from the summary, not the raw history.
+    last_request = provider.requests[-1]
+    assert "Summary: user demoed echo." in last_request[1]["content"]
+    assert len(last_request) < 6  # compacted: summary + kept messages, not full history
+
+
+def test_session_persistence_round_trip(tmp_path: Path) -> None:
+    provider = FakeProvider([[Delta(text="hi")]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "hello")
+    reloaded = Session.open(agent.session.path)
+    assert [m["content"] for m in reloaded.messages()] == ["hello", "hi"]
