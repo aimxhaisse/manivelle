@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "manivelle"
+version = "0.1.0"
+description = "A very minimal, extensible coding agent harness in Python (a pi clone)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+manivelle = "manivelle.cli:main"
+
+[project.entry-points."manivelle.plugins"]
+# plugins can register themselves here, e.g.:
+# demo = "mypkg.mymodule:setup"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/manivelle"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

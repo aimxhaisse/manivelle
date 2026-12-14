@@ -1,0 +1,124 @@
+"""Core data types: tool calls, provider deltas, and agent events."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+
+def new_id() -> str:
+    """Short unique id, used for sessions and tool calls."""
+    return uuid.uuid4().hex[:12]
+
+
+# ---------------------------------------------------------------- tool calls
+
+
+@dataclass(slots=True)
+class ToolCall:
+    """A tool invocation requested by the model."""
+
+    id: str
+    name: str
+    arguments: str = ""  # raw JSON string, as sent by the provider (may stream in fragments)
+
+    @property
+    def parsed(self) -> dict[str, Any]:
+        try:
+            value = json.loads(self.arguments or "{}")
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "arguments": self.arguments}
+
+
+# ----------------------------------------------------------- provider deltas
+
+
+@dataclass(slots=True)
+class ToolCallDelta:
+    """A fragment of a streamed tool call."""
+
+    index: int
+    id: str | None = None
+    name: str | None = None
+    arguments: str | None = None
+
+
+@dataclass(slots=True)
+class Usage:
+    """Token counts reported by the provider for one request."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+@dataclass(slots=True)
+class Delta:
+    """One streamed chunk from a provider: text, a tool-call fragment, or usage."""
+
+    text: str = ""
+    tool_call: ToolCallDelta | None = None
+    usage: Usage | None = None
+
+
+# ------------------------------------------------------------------- events
+
+
+@dataclass(slots=True)
+class TextDelta:
+    """Assistant text as it streams in."""
+
+    text: str
+
+
+@dataclass(slots=True)
+class ToolStarted:
+    """The agent is about to run a tool."""
+
+    call: ToolCall
+
+
+@dataclass(slots=True)
+class ToolFinished:
+    """A tool finished; `result` is the (possibly error) tool output."""
+
+    call: ToolCall
+    result: str
+
+
+@dataclass(slots=True)
+class TurnDone:
+    """The agent finished its work for one user message."""
+
+
+@dataclass(slots=True)
+class Compacted:
+    """Older history was summarized to keep the context small."""
+
+    summary: str
+
+
+@dataclass(slots=True)
+class Error:
+    """A fatal error during the run."""
+
+    message: str
+
+
+Event = TextDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
+
+
+# -------------------------------------------------------------------- hooks
+
+
+class ToolBlocked(Exception):
+    """Raise inside a `tool_call` hook to block the tool call."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason

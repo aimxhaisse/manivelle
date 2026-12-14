@@ -1,0 +1,464 @@
+"""Full-screen TUI: status bar, scrolling body, bottom editor box.
+
+Hand-rolled ANSI (alternate screen, absolute cursor placement), no deps.
+Layout: row 1 status bar; rows 2..body body (top-aligned, padded); last rows
+the editor box, always pinned to the bottom.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import sys
+import termios
+import tty
+from collections.abc import Callable
+from contextlib import suppress
+from itertools import count
+from pathlib import Path
+from typing import Any
+
+from .agent import Agent
+from .ansi import (
+    ACCENT,
+    BAR_BG,
+    BOLD,
+    BRAND,
+    DIM,
+    ERR,
+    OK,
+    PROMPT,
+    RED,
+    RESET,
+    WARN,
+    LineFormatter,
+    _width,
+    truncate_to_width,
+    wrap_line,
+)
+from .editor import Editor, Key, KeyParser
+from .provider import ProviderError
+from .session import Session
+from .types import Compacted, Error, TextDelta, ToolFinished, ToolStarted, TurnDone
+
+TICK_SECONDS = 0.06
+SPINNER_FRAME_SECONDS = 0.15
+MAX_BODY_LINES = 1000
+BOX_CHROME = 3  # │ + space + … + │ columns consumed by the editor box frame
+
+HELP = """/help    show this help
+/tools   list registered tools
+/new     start a fresh session
+/exit    quit (also Ctrl-D)"""
+
+
+class Spinner:
+    """A tiny braille spinner on stderr; stops itself on the first agent event."""
+
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, label: str = "thinking") -> None:
+        self.label = label
+        self._task: asyncio.Task[None] | None = None
+        self._active = False
+
+    async def start(self) -> None:
+        if not sys.stderr.isatty():
+            return
+        self._active = True
+        self._task = asyncio.create_task(self._spin())
+
+    async def _spin(self) -> None:
+        for i in count():
+            if not self._active:
+                return
+            sys.stderr.write(f"\r{DIM}{self.FRAMES[i % len(self.FRAMES)]} {self.label}{RESET}")
+            sys.stderr.flush()
+            await asyncio.sleep(0.1)
+
+    async def stop(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        if self._task:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+        sys.stderr.write("\r\x1b[K")
+        sys.stderr.flush()
+
+
+class Screen:
+    """Scrolling body buffer with a streaming-line tail."""
+
+    def __init__(self, formatter: Callable[..., str] | None = None) -> None:
+        self.lines: list[str] = []
+        self.current = ""  # line currently being streamed
+        self.formatter = formatter
+
+    def add(self, line: str) -> None:
+        self.lines.append(line)
+        del self.lines[:-MAX_BODY_LINES]  # bound memory
+
+    def append_text(self, text: str) -> None:
+        parts = (self.current + text).split("\n")
+        self.current = parts.pop()
+        for part in parts:
+            self.add(self.formatter(part, final=True) if self.formatter else part)
+
+
+def flush_current(screen: Screen) -> None:
+    """Commit the half-streamed line to the body.
+
+    A reply not ending in newline would otherwise stay in screen.current and
+    render() draws it after ALL committed lines — making it float below later
+    content (commands, next turns) and wreck the spacing.
+    """
+    if screen.current:
+        screen.add(screen.current)
+        screen.current = ""
+
+
+def repair_interrupted(agent: Agent) -> None:
+    """Keep the session valid after an interrupt: answer any dangling tool calls."""
+    last = agent.session.entries[-1].message if agent.session.entries else None
+    if last and last.get("role") == "assistant" and last.get("tool_calls"):
+        for tc in last["tool_calls"]:
+            agent.session.append({"role": "tool", "tool_call_id": tc["id"], "content": "Interrupted by user."})
+
+
+# ---------------------------------------------------------------- status bar
+
+
+def _fmt_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def ctx_meter(agent: Agent) -> str:
+    """A 10-cell block meter for context usage: ▰▰▰▱▱▱▱▱▱▱ 30%."""
+    if not agent.context_window:
+        return f"{DIM}ctx off{RESET}"
+    frac = min(1.0, agent.stats.context_tokens / agent.context_window)
+    filled = round(frac * 10)
+    color = OK if frac < 0.5 else WARN if frac < agent.compact_at else ERR
+    bar = f"{color}{'▰' * filled}{'▱' * (10 - filled)}{RESET}"
+    return f"{DIM}ctx{RESET} {bar} {DIM}{100 * frac:.0f}%{RESET}"
+
+
+def stats_line(agent: Agent) -> str:
+    s = agent.stats
+    return (
+        f"{ACCENT}↑{RESET} {_fmt_tokens(s.prompt_tokens)} sent"
+        f" · {OK}↓{RESET} {_fmt_tokens(s.completion_tokens)} recv"
+        f" · {ctx_meter(agent)} · turn {s.turns} · {s.tool_calls} tools"
+    )
+
+
+def build_bar(left: str, pieces: list[str], spinner: str, cols: int) -> str:
+    """Status bar: left title + right stats, trimmed to fit cols.
+
+    The spinner counts toward the width budget; pieces are dropped from the
+    tail until everything fits, and the result is truncated as a last resort
+    so the bar can never wrap (a wrapped bar would shift the whole frame).
+    """
+    while pieces and _width(left) + _width(spinner) + _width(" · ".join(pieces)) + 1 > cols:
+        pieces.pop()
+    right = (spinner + " ") if spinner else ""
+    right += " · ".join(pieces)
+    bar = f"{BAR_BG}{left}{' ' * max(0, cols - _width(left) - _width(right))}{right}{RESET}"
+    return truncate_to_width(bar, cols)
+
+
+def git_branch(cwd: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "branch", "--show-current"], capture_output=True, text=True, timeout=2
+        )
+        return result.stdout.strip()
+    except Exception:
+        return ""
+
+
+def status_pieces(agent: Agent) -> list[str]:
+    s = agent.stats
+    return [
+        f"{ACCENT}↑{RESET} {_fmt_tokens(s.prompt_tokens)} sent",
+        f"{OK}↓{RESET} {_fmt_tokens(s.completion_tokens)} recv",
+        ctx_meter(agent),
+        f"turn {s.turns}",
+        f"{s.tool_calls} tools",
+    ]
+
+
+# ------------------------------------------------------------ event styling
+
+
+def result_preview(result: str) -> str:
+    lines = result.strip().splitlines()
+    return lines[0][:120] if lines else ""
+
+
+def is_error_result(result: str) -> bool:
+    return result.startswith(("Error", "Blocked", "Exit code"))
+
+
+def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
+    """Run a /command. Returns False when the REPL should exit."""
+    command = text.partition(" ")[0]
+    if command in ("/exit", "/quit"):
+        return False
+    if command == "/help":
+        for line in HELP.splitlines():
+            add(DIM + line + RESET)
+    elif command == "/tools":
+        for name, tool in agent.tools.items():
+            add(f"  {DIM}{name}{RESET}: {tool.description}")
+    elif command == "/new":
+        agent.session = Session.create(agent.cwd / ".manivelle" / "sessions")
+        add(f"{DIM}new session: {agent.session.path}{RESET}")
+    else:
+        add(f"unknown command {command}; try /help")
+    return True
+
+
+# ------------------------------------------------------- full-screen REPL
+
+# Zero-argument editor actions, dispatched by key name.
+_EDITOR_ACTIONS: dict[str, str] = {
+    "backspace": "backspace",
+    "delete": "delete",
+    "delete_word": "delete_word",
+    "word_left": "word_left",
+    "word_right": "word_right",
+    "home": "home",
+    "end": "end",
+}
+_ARROW_MOVES: dict[str, tuple[int, int]] = {"up": (-1, 0), "down": (1, 0), "left": (0, -1), "right": (0, 1)}
+
+
+async def fullscreen_repl(agent: Agent) -> None:
+    screen = Screen(formatter=LineFormatter())
+    editor = Editor()
+    parser = KeyParser()
+    status = ""  # non-empty -> show spinner frame in the bar
+    branch = git_branch(agent.cwd)
+    phase = "input"  # "input" | "chat"
+    turn_task: asyncio.Task[None] | None = None
+    editor_cursor_col = 5  # updated by editor_block for the cursor row
+    submissions: asyncio.Queue[str | None] = asyncio.Queue()
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+
+    def title_left() -> str:
+        left = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM} · {agent.provider.model}{RESET}"
+        if branch:
+            left += f"{DIM} · {RESET}{ACCENT}{branch}{RESET}"
+        return left
+
+    def spinner_frame() -> str:
+        if not status:
+            return ""
+        frame = Spinner.FRAMES[int(asyncio.get_running_loop().time() / SPINNER_FRAME_SECONDS) % len(Spinner.FRAMES)]
+        return f"{ACCENT}{frame}{RESET}"
+
+    def editor_block(rows: int) -> list[str]:
+        nonlocal editor_cursor_col
+        cols = shutil.get_terminal_size().columns
+        block = [f"{DIM}╭{'─' * (cols - 2)}╮{RESET}"]
+        for i, line in enumerate(editor.lines):
+            prefix = f"{BOLD}{PROMPT}❯{RESET} " if i == 0 else f"{DIM}  {RESET}"
+            wp = _width(prefix)
+            budget = max(0, cols - BOX_CHROME - wp)
+            # Long lines scroll horizontally around the cursor instead of
+            # truncating at the start (which would freeze the visible edit).
+            start = 0
+            if i == editor.row and len(line) > budget:
+                start = max(0, min(editor.col, len(line)) - budget + 1)
+            shown = line[start : start + budget]
+            pad = max(0, cols - BOX_CHROME - wp - _width(shown))
+            block.append(f"{DIM}│{RESET} {prefix}{shown}{' ' * pad}{DIM}│{RESET}")
+            if i == editor.row:
+                editor_cursor_col = min(3 + wp + max(0, editor.col - start), cols - 1)
+        block.append(f"{DIM}╰{'─' * (cols - 2)}╯{RESET}")
+        hint = (
+            "enter send · ctrl+j newline · ctrl+c clear/interrupt · ctrl+d quit"
+            if phase == "input"
+            else "working… ctrl+c interrupts · you can keep typing"
+        )
+        block.append(f"{DIM}{truncate_to_width(hint, cols)}{RESET}")  # must not wrap
+        return block[-(rows - 4) :] if rows > 5 else block
+
+    def render() -> None:
+        cols, rows = shutil.get_terminal_size()  # terminal_size is (columns, lines)
+        block = editor_block(rows)
+        body_h = max(0, rows - 1 - len(block))
+        body = [*screen.lines, screen.current] if screen.current else list(screen.lines)
+        visible: list[str] = []
+        for line in body:
+            visible.extend(wrap_line(line, cols))
+        visible = visible[-body_h:]  # keep the bottom; older content scrolls off
+        visible += [""] * (body_h - len(visible))  # pad so the box stays pinned
+
+        def out(line: str) -> str:
+            # \033[K erases from the cursor: on a full-width line the cursor
+            # sits in pending-wrap on the last column, so EL would eat it.
+            return line if _width(line) >= cols else line + "\033[K"
+
+        # Row 1: status bar. Then body. Then editor box (pinned to bottom).
+        # \r\n separators: raw mode disables ONLCR, so a bare \n keeps column.
+        bar = build_bar(title_left(), status_pieces(agent), spinner_frame(), cols)
+        frame = [f"\033[H{out(bar)}"]
+        frame.extend(out(line) for line in visible)
+        frame.extend(out(line) for line in block)
+        # Tail sequences must NOT be newline-separated: an LF on the bottom row
+        # scrolls the screen, desyncing the absolute cursor placement that follows.
+        tail = "\033[J"
+        if phase == "input":
+            box_top = rows - len(block) + 1
+            tail += f"\033[{box_top + 1 + editor.row};{editor_cursor_col}H\033[?25h"
+        else:
+            tail += "\033[?25l"
+        sys.stdout.write("\r\n".join(frame) + tail)
+        sys.stdout.flush()
+
+    def handle_event(event: object) -> None:
+        nonlocal status
+        status = ""
+        if isinstance(event, TextDelta):
+            screen.append_text(event.text)
+        elif isinstance(event, ToolStarted):
+            arguments = ", ".join(f"{k}={v!r}" for k, v in event.call.parsed.items())
+            screen.add(f"  {DIM}⚙{RESET} {ACCENT}{event.call.name}{RESET} {DIM}{arguments[:120]}{RESET}")
+        elif isinstance(event, ToolFinished):
+            tone = ERR if is_error_result(event.result) else OK
+            screen.add(f"  {tone}✓{RESET} {DIM}{result_preview(event.result)}{RESET}")
+        elif isinstance(event, Compacted):
+            screen.add(f"  {WARN}…{RESET} {DIM}context compacted ({len(event.summary)}-char summary){RESET}")
+        elif isinstance(event, TurnDone):
+            flush_current(screen)
+            # Normalize turn endings: drop the model's trailing blank lines,
+            # then add exactly one separator.
+            while screen.lines and screen.lines[-1] == "":
+                screen.lines.pop()
+            screen.add("")
+        elif isinstance(event, Error):
+            screen.add(f"  {ERR}✗ {event.message}{RESET}")
+
+    async def run_turn(text: str) -> None:
+        nonlocal status
+        status = "thinking"
+        try:
+            async for event in agent.chat(text):
+                handle_event(event)
+        except asyncio.CancelledError:
+            repair_interrupted(agent)
+            flush_current(screen)
+            screen.add(f"{DIM}(interrupted){RESET}")
+        except (ProviderError, OSError) as exc:
+            screen.add(f"{RED}error: {exc}{RESET}")
+        finally:
+            status = ""
+            flush_current(screen)  # never leave a half-streamed line floating
+
+    def handle_key(key: Key) -> None:
+        nonlocal turn_task
+        match key.name:
+            case "text":
+                editor.insert(key.text)
+            case "paste":
+                editor.insert(key.text.replace("\r\n", "\n").replace("\r", "\n"))
+            case "newline":
+                editor.newline()
+            case "submit":
+                submit()
+            case "cancel":
+                if turn_task is not None:
+                    turn_task.cancel()
+                elif editor.text.strip():
+                    editor.reset()
+            case "quit":
+                if not editor.text.strip():
+                    submissions.put_nowait(None)
+            case _:
+                if (move := _ARROW_MOVES.get(key.name)) is not None:
+                    editor.move(*move)
+                elif action := _EDITOR_ACTIONS.get(key.name):
+                    getattr(editor, action)()
+
+    def submit() -> None:
+        text = editor.text.strip()
+        if text:
+            editor.reset()
+            submissions.put_nowait(text)
+
+    def on_stdin() -> None:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            return
+        if not data:
+            submissions.put_nowait(None)
+            return
+        for key in parser.feed(data):
+            handle_key(key)
+
+    async def tick() -> None:
+        while True:
+            render()
+            await asyncio.sleep(TICK_SECONDS)
+
+    def banner() -> None:
+        width = min(shutil.get_terminal_size().columns - 4, 64)
+        title = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM}  a minimal coding agent{RESET}"
+        screen.add("")
+        screen.add(f"  {DIM}╭{'─' * width}╮{RESET}")
+        screen.add(f"  {DIM}│{RESET}{title}{' ' * max(0, width - _width(title))}{DIM}│{RESET}")
+        screen.add(f"  {DIM}╰{'─' * width}╯{RESET}")
+        screen.add(f"  {DIM}model {agent.provider.model} · {agent.provider.base_url}{RESET}")
+        screen.add(f"  {DIM}session {agent.session.path.name} · {agent.cwd}{RESET}")
+        screen.add(f"  {DIM}/help  /tools  /new  /exit{RESET}")
+        screen.add("")
+
+    async def main_loop() -> None:
+        nonlocal branch, phase, turn_task
+        while True:
+            item = await submissions.get()
+            if item is None:  # ctrl+d / EOF
+                return
+            # Exactly one blank line between previous content and this instruction.
+            if screen.lines and screen.lines[-1] != "":
+                screen.add("")
+            lines = item.splitlines()
+            screen.add(f"{BOLD}{PROMPT}❯{RESET} {BOLD}{lines[0]}{RESET}")
+            for line in lines[1:]:
+                screen.add(f"{DIM}  {line}{RESET}")
+            screen.add("")  # breathing room between the instruction and the reply
+            if item.startswith("/"):
+                if not run_command(agent, screen.add, item):
+                    return
+                continue
+            phase = "chat"
+            turn_task = asyncio.create_task(run_turn(item))
+            await turn_task
+            turn_task = None
+            phase = "input"
+            branch = git_branch(agent.cwd)  # the agent may have committed
+
+    loop = asyncio.get_running_loop()
+    sys.stdout.write("\033[?1049h\033[2J\033[?2004h")  # alt screen + bracketed paste
+    tty.setraw(fd)
+    loop.add_reader(fd, on_stdin)
+    ticker = asyncio.create_task(tick())
+    try:
+        banner()
+        await main_loop()
+    finally:
+        ticker.cancel()
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        with suppress(asyncio.CancelledError):
+            await ticker
+        sys.stdout.write("\033[?25h\033[?2004l\033[?1049l")
+        sys.stdout.flush()
