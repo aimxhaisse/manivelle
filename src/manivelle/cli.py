@@ -122,7 +122,7 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
     finally:
         await spinner.stop()
     print()
-    print(f"{DIM}{stats_line(agent)}{RESET}", file=sys.stderr)
+    print(f"{DIM}{stats_line(agent, cache=True)}{RESET}", file=sys.stderr)
 
 
 # ---------------------------------------------------------- line-mode REPL
@@ -174,7 +174,7 @@ async def line_repl(agent: Agent) -> None:
         finally:
             await spinner.stop()
         print()
-        print(f"{DIM}{stats_line(agent)}{RESET}")
+        print(f"{DIM}{stats_line(agent, cache=True)}{RESET}")
 
 
 async def repl(agent: Agent) -> None:
