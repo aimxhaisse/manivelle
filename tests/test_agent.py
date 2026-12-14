@@ -167,3 +167,85 @@ def test_session_persistence_round_trip(tmp_path: Path) -> None:
     collect(agent, "hello")
     reloaded = Session.open(agent.session.path)
     assert [m["content"] for m in reloaded.messages()] == ["hello", "hi"]
+
+def test_throughput_rates_are_measured(tmp_path: Path) -> None:
+    # Rates come from wall-clock time around the request, so a slow fake
+    # provider yields finite rates (and no division by zero).
+    async def slow_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+        await asyncio.sleep(0.02)
+        yield Delta(text="hi", usage=Usage(prompt_tokens=400, completion_tokens=40))
+
+    provider = FakeProvider([])
+    provider.stream = slow_stream  # type: ignore[method-assign]
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+
+    assert agent.stats.request_seconds > 0
+    assert agent.stats.request_out_tps == 40 / agent.stats.request_seconds
+    assert agent.stats.request_in_tps == 400 / agent.stats.request_seconds
+    # One request so far: the session average equals that request's rate.
+    assert agent.stats.avg_out_tps == agent.stats.request_out_tps
+    assert agent.stats.avg_in_tps == agent.stats.request_in_tps
+
+    # A second request: elapsed grows, the last-request rate is per-request,
+    # while the averages stay cumulative over both.
+    collect(agent, "y")
+    last, total = agent.stats.request_seconds, agent.stats.elapsed
+    assert total >= last and total > 0
+    assert agent.stats.request_out_tps == 40 / last
+    assert agent.stats.avg_out_tps == agent.stats.completion_tokens / total
+
+
+def test_stats_reset_clears_rates(tmp_path: Path) -> None:
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=10, completion_tokens=2))]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    agent.stats.reset()
+    assert agent.stats.prompt_tokens == 0 and agent.stats.elapsed == 0
+    assert agent.stats.avg_in_tps == agent.stats.avg_out_tps == 0.0
+
+
+def test_cached_tokens_are_not_double_counted(tmp_path: Path) -> None:
+    # Endpoint reports the FULL input (cache included) and repeats the cached
+    # part: it must not be added a second time.
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=100, completion_tokens=5, cached_prompt_tokens=80))]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    assert agent.stats.prompt_tokens == 100
+    assert agent.stats.cached_tokens == 80
+    # ... and the input rate covers the whole request, not just the fresh part.
+    assert agent.stats.request_in_tps == 100 / agent.stats.request_seconds
+
+
+def test_separately_reported_cache_tokens_are_added(tmp_path: Path) -> None:
+    # Endpoint reports only the NON-cached remainder plus the cache separately:
+    # both halves belong to the input total.
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=20, completion_tokens=5, reported_cache_tokens=80))]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    assert agent.stats.prompt_tokens == 100
+    assert agent.stats.cached_tokens == 80
+    assert agent.stats.request_in_tps == 100 / agent.stats.request_seconds
+
+
+def test_no_cache_reporting_leaves_totals_untouched(tmp_path: Path) -> None:
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=100, completion_tokens=5))]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    assert (agent.stats.prompt_tokens, agent.stats.cached_tokens) == (100, 0)
+
+
+def test_every_request_counts_its_full_prompt(tmp_path: Path) -> None:
+    # The context is re-sent every request, so the input total grows with the
+    # number of requests — that is what "tokens sent to the model" means.
+    provider = FakeProvider(
+        [
+            [Delta(text="a", usage=Usage(prompt_tokens=10, completion_tokens=1))],
+            [Delta(text="b", usage=Usage(prompt_tokens=25, completion_tokens=1))],
+        ]
+    )
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "x")
+    collect(agent, "y")
+    assert agent.stats.prompt_tokens == 35
+    assert agent.stats.context_tokens == 25  # most recent request only
