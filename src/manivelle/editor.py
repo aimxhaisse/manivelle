@@ -189,22 +189,56 @@ class Editor:
         self.row = 0
         self.col = 0
         self._yank: list[str] = []  # emacs kill ring, most recent first
+        # Lines past MAX_LINES, oldest-first: kept whole, shown collapsed.
+        self._overflow: list[str] = []
 
     @property
     def text(self) -> str:
         return "\n".join(self.lines)
 
+    @property
+    def visible_rows(self) -> list[str]:
+        """Lines to render, with overflow collapsed to a single marker row."""
+        marker = [f"[{len(self._overflow)} more lines above… ↑]"] if self._overflow else []
+        return [*marker, *self.lines]
+
+    @property
+    def has_overflow(self) -> bool:
+        return bool(self._overflow)
+
+    def _pull_overflow(self) -> None:
+        """Move the most recent overflow line back into view at row 0."""
+        # No _cap() here: lines was already within the cap, and re-stashing
+        # would immediately push the pulled line back out of view.
+        self.lines.insert(0, self._overflow.pop())
+
+    def _push_overflow(self) -> None:
+        """Move the top visible line back into overflow (from row 0)."""
+        self._overflow.append(self.lines.pop(0))
+        self.row = 0
+        self.col = 0
+
     def reset(self) -> None:
         self.lines = [""]
         self.row = self.col = 0
+        self._overflow = []
 
     def _cap(self) -> None:
-        if len(self.lines) > self.MAX_LINES:
-            excess = len(self.lines) - self.MAX_LINES
+        """Bound the buffer to MAX_LINES by stashing older lines in _overflow.
+
+        _overflow is oldest-first, so repeated stashes and pulls never lose
+        or reorder lines. Nothing is dropped here: the full buffer survives
+        for display, editing, and submit.
+        """
+        excess = len(self.lines) - self.MAX_LINES
+        if excess > 0:
+            self._overflow = [*self._overflow, *self.lines[:excess]]  # oldest-first
             del self.lines[:excess]
             self.row = max(0, self.row - excess)
 
     def insert(self, text: str) -> None:
+        # Overflow is NOT merged here: inserting at the cursor must not
+        # resurrect hidden lines into the middle of the buffer.
         for i, part in enumerate(text.split("\n")):
             if i > 0:
                 self.newline()
@@ -329,7 +363,13 @@ class Editor:
         self.col = col
 
     def move_up_line(self) -> None:
+        if self.row == 0 and self._overflow:
+            self._pull_overflow()  # pull one overflow line back into view
+            return
         self.move(-1, 0)
 
     def move_down_line(self) -> None:
+        if self.row == len(self.lines) - 1 and self._overflow:
+            self._push_overflow()  # hand the top line back to overflow
+            return
         self.move(1, 0)

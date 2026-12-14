@@ -66,8 +66,15 @@ recorded → repeat until the model stops calling tools. Sessions are JSONL
 files under `.manivelle/sessions/`; `--continue` resumes the latest one.
 
 The REPL shows a loading spinner while waiting, and a stats line after each
-turn: tokens sent/received, current context size vs. window, turns, tool
-calls.
+turn: tokens sent/received, throughput (tok/s of the last request and the
+session average), current context size vs. window, turns, tool calls, and the
+total model time. Rates are measured over request time only — time spent
+waiting for you at the prompt does not count.
+
+`tokens sent` is the sum of every request's `prompt_tokens`, i.e. all the
+input the model actually processed — the context is re-sent on each turn, so
+it grows super-linearly by design. The cached share is shown next to it
+(`(40% cached)`) when the endpoint reports one; `/nocache` hides it.
 
 ## Context & auto-compaction
 
@@ -165,12 +172,18 @@ live stats and a context block-meter, conversation body, and a pi-style
 | arrows, `home`/`end`, `ctrl+a`/`ctrl*e`, `alt+b`/`alt+f` | move |
 | `ctrl+c` | interrupt the agent / clear the editor |
 | `ctrl+d` | quit (when the editor is empty) |
+| `ctrl+k` / `ctrl+y` | emacs kill-line / yank |
+| `ctrl+left` / `ctrl+right` | move by word |
+| `ctrl+up` / `ctrl+down` | move by line |
+| mouse wheel | scroll the conversation back / forward |
 
 You can keep typing while the agent works; `ctrl+c` interrupts and repairs
 the session (dangling tool calls get an "interrupted" result). Multi-line
-pastes arrive via bracketed paste and land in the editor intact.
+pastes arrive via bracketed paste and land in the prompt intact: the buffer
+keeps every line even past the visible cap, collapsing the hidden lines into
+a `[N more lines above… ↑]` marker that `ctrl+up` unfolds one line at a time.
 
-REPL commands: `/help`, `/tools`, `/new` (fresh session), `/exit`.
+REPL commands: `/help`, `/tools`, `/stats`, `/nocache`, `/new` (fresh session + fresh stats), `/exit`.
 
 ## Tests
 
