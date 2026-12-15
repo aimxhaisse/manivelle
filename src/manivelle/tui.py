@@ -683,14 +683,14 @@ class ManivelleApp(App[None]):
         Binding("ctrl+d", "exit_app", "quit", priority=True),
     ]
 
-    def __init__(self, agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
+    def __init__(self, agent: Agent) -> None:
         super().__init__()
         self.agent = agent
         self.repl = Repl(agent)
         self.history = PromptHistory()
         self.branch = git_branch(agent.cwd)
-        self.banner_flavor = banner_flavor  # MOTD art flavor (see banner.py)
         self._frame = 0  # MOTD animation frame
+        self._settle_at = 0  # the frame at which the intro is over (see _start_motd_timer)
         self._sent = 0  # transcript lines already written to the log
         self._seen = 0  # Screen.serial at the last sync
         self._busy = False
@@ -718,16 +718,12 @@ class ManivelleApp(App[None]):
         self._start_motd_timer()
 
     def _start_motd_timer(self) -> None:
-        """Tick the MOTD animation while it has frames left to show.
-
-        `typeout` is a one-shot intro: once it has typed the word it settles
-        into `wave`, which animates forever — so the timer keeps running. A
-        flavor with a finite life stops itself instead of burning CPU on a
-        picture that never changes again.
-        """
-        if not banner.animated(self.banner_flavor) or self._motd_timer is not None:
+        """Start the MOTD's animation clock (see `_tick_motd` for when it stops)."""
+        if self._motd_timer is not None:
             return
-        self._motd_timer = self.set_interval(banner.frame_seconds(self.banner_flavor), self._tick_motd)
+        rows = banner.wordmark(self.size.width if self.is_mounted else 0)
+        self._motd_timer = self.set_interval(banner.TYPEOUT_FRAME_SECONDS, self._tick_motd)
+        self._settle_at = banner.settle_frame(rows) + 1
 
     # -- the MOTD -------------------------------------------------------------
 
@@ -738,12 +734,8 @@ class ManivelleApp(App[None]):
         without disturbing the log; it hides itself once the user types, when
         the transcript starts filling the screen.
         """
-        flavor = banner.resolve(self.banner_flavor)
         cols = self.size.width if self.is_mounted else 0
-        lines = banner.banner_lines(flavor, self._frame, cols=cols)
-        if flavor == "none":
-            # no art, but still say who's talking
-            lines = [f"  {BOLD}{BRAND}◆ manivelle{RESET} {DIM}{banner.BANNER_TAGLINE}{RESET}"]
+        lines = banner.banner_lines(self._frame, cols=cols)
         lines += [
             f"  {DIM}model {self.agent.provider.model} · {self.agent.provider.base_url}{RESET}",
             f"  {DIM}session {self.agent.session.path.name} · {self.agent.cwd}{RESET}",
@@ -768,10 +760,18 @@ class ManivelleApp(App[None]):
             motd.update(Text.from_ansi(self._motd()))
 
     def _tick_motd(self) -> None:
-        """Advance the MOTD animation (it stops for good once the user types)."""
+        """Advance the MOTD animation, and stand down when the word is complete.
+
+        The intro is one-shot: once the last column is typed the picture is
+        finished, so the clock stops rather than redrawing a still image every
+        frame (it also stops for good once the user starts typing).
+        """
         if self._talking:
             return
         self._frame += 1
+        if self._frame == self._settle_at and self._motd_timer is not None:
+            self._motd_timer.stop()  # the intro is over: the word is complete
+            self._motd_timer = None
         self._refresh_motd()
 
     # -- widget sync ---------------------------------------------------------
@@ -914,5 +914,5 @@ class ManivelleApp(App[None]):
                 self._start_turn(self._pending.pop(0))
 
 
-async def fullscreen_repl(agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
-    await ManivelleApp(agent, banner_flavor).run_async()
+async def fullscreen_repl(agent: Agent) -> None:
+    await ManivelleApp(agent).run_async()

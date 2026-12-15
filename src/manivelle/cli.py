@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import banner
 from .agent import DEFAULT_SYSTEM, Agent
 from .ansi import DIM, PROMPT, RED, RESET, BOLD, THOUGHT
 from .markdown import Markdown
@@ -48,11 +47,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", type=Path, metavar="JSONL", help="open (or create) a session file")
     parser.add_argument("--continue", action="store_true", dest="continue_", help="continue the most recent session")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="override the system prompt")
-    parser.add_argument(
-        "--banner",
-        metavar="FLAVOR",
-        help=f"MOTD art flavor: {', '.join(banner.BANNERS)} (default: {banner.BANNER_DEFAULT})",
-    )
     return parser
 
 
@@ -84,16 +78,6 @@ def resolve_provider(args: argparse.Namespace, cfg: dict[str, Any]) -> OpenAIPro
     if not api_key and urlparse(base_url).hostname not in LOCAL_HOSTS:
         sys.exit("manivelle: no API key. Set MANIVELLE_API_KEY, put api_key in the config file, or use a local --base-url.")
     return OpenAIProvider(model=model, api_key=api_key, base_url=base_url)
-
-
-def resolve_banner(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
-    """Precedence: CLI flag > env var > config file > default.
-
-    An unknown name is not an error: it falls back to the static wordmark, so
-    a typo in a config file never blocks a session.
-    """
-    name = _first(args.banner, os.environ.get("MANIVELLE_BANNER"), cfg.get("banner"), banner.BANNER_DEFAULT)
-    return name if name in banner.BANNERS else "plain"
 
 
 def resolve_session(args: argparse.Namespace) -> Session:
@@ -206,10 +190,10 @@ async def line_repl(agent: Agent) -> None:
         print(f"{DIM}{stats_line(agent, cache=True)}{RESET}")
 
 
-async def repl(agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
+async def repl(agent: Agent) -> None:
     """Full-screen TUI on a terminal, plain line mode when piped."""
     if sys.stdout.isatty():
-        await fullscreen_repl(agent, banner_flavor)
+        await fullscreen_repl(agent)
     else:
         await line_repl(agent)
 
@@ -222,7 +206,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.prompt:
             asyncio.run(run_prompt(agent, args.prompt))
         else:
-            asyncio.run(repl(agent, resolve_banner(args, cfg)))
+            asyncio.run(repl(agent))
     except KeyboardInterrupt:
         pass
 

@@ -182,7 +182,7 @@ def test_motd_shows_art_and_the_run_facts() -> None:
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             agent = _agent(Path(tmp), [])
-            app = ManivelleApp(agent, "plain")
+            app = ManivelleApp(agent)
             async with app.run_test(size=(120, 30)) as pilot:
                 motd = _motd_plain(app)
                 assert banner.BANNER_TAGLINE in motd
@@ -192,21 +192,18 @@ def test_motd_shows_art_and_the_run_facts() -> None:
     asyncio.run(scenario())
 
 
-def test_motd_flavors_are_selectable_and_animated() -> None:
-    """Each flavor renders its own art; the animated ones change over time."""
+def test_the_motd_is_animated() -> None:
+    """The one banner the app has: its color sweeps over the fixed glyphs."""
 
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for flavor in ("wave", "breathe", "typeout"):
-                agent = _agent(Path(tmp), [])
-                app = ManivelleApp(agent, flavor)
-                async with app.run_test(size=(120, 30)) as pilot:
-                    frames = set()
-                    for frame in range(4):
-                        app._frame = frame
-                        frames.add(app._motd())
-                    assert len(frames) > 1, flavor  # the MOTD is alive
-                    assert app.banner_flavor == flavor
+            app = ManivelleApp(_agent(Path(tmp), []))
+            async with app.run_test(size=(120, 30)) as pilot:
+                frames = set()
+                for frame in range(4):
+                    app._frame = frame
+                    frames.add(app._motd())
+                assert len(frames) > 1  # the MOTD is alive
 
     asyncio.run(scenario())
 
@@ -217,7 +214,7 @@ def test_motd_hides_once_the_user_types() -> None:
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             agent = _agent(Path(tmp), [[Delta(text="hi\n")]])
-            app = ManivelleApp(agent, "crank")
+            app = ManivelleApp(agent)
             async with app.run_test(size=(120, 30)) as pilot:
                 assert app.query_one("#motd").styles.display != "none"
                 app.query_one("#input", PromptArea).insert("go")
@@ -230,29 +227,17 @@ def test_motd_hides_once_the_user_types() -> None:
     asyncio.run(scenario())
 
 
-def test_motd_none_falls_back_to_a_one_line_header() -> None:
-    """`none` still says who's talking, just without the art."""
+def test_motd_survives_a_cramped_terminal() -> None:
+    """Too narrow for art, the header still says who's talking."""
 
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            app = ManivelleApp(_agent(Path(tmp), []), "none")
-            async with app.run_test(size=(120, 30)) as pilot:
+            agent = _agent(Path(tmp), [])
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(20, 20)) as pilot:
                 motd = _motd_plain(app)
-                assert "manivelle" in motd
-                assert banner.BANNER_TAGLINE in motd
-
-    asyncio.run(scenario())
-
-
-def test_unknown_banner_flavor_degrades_to_plain() -> None:
-    """A typo in the flag/config must not break the session."""
-
-    async def scenario() -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            app = ManivelleApp(_agent(Path(tmp), []), "definitely-not-a-flavor")
-            async with app.run_test(size=(120, 30)) as pilot:
-                assert app._motd()  # still renders
-                assert banner.BANNER_TAGLINE in _motd_plain(app)
+                assert agent.provider.model in motd  # still says who's talking
+                assert agent.session.path.name in motd
 
     asyncio.run(scenario())
 
@@ -467,51 +452,36 @@ def test_the_prompt_stops_growing_and_scrolls_instead() -> None:
     asyncio.run(scenario())
 
 
-def test_the_motd_timer_stops_when_the_flavor_is_still() -> None:
-    """A still flavor (plain/none) must not run an animation clock at all."""
+def test_the_motd_timer_gets_a_clock() -> None:
+    """The intro animates, so the MOTD has a tick driving it."""
 
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for flavor in ("plain", "none"):
-                app = ManivelleApp(_agent(Path(tmp), []), flavor)
-                async with app.run_test(size=(120, 30)) as pilot:
-                    await pilot.pause()
-                    assert app._motd_timer is None, flavor
-
-    asyncio.run(scenario())
-
-
-def test_the_motd_timer_runs_for_animated_flavors() -> None:
-    """An animated flavor gets a clock, and `typeout` keeps it after settling."""
-
-    async def scenario() -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            for flavor in ("wave", "breathe", "typeout"):
-                app = ManivelleApp(_agent(Path(tmp), []), flavor)
-                async with app.run_test(size=(120, 30)) as pilot:
-                    await pilot.pause()
-                    assert app._motd_timer is not None, flavor
-
-    asyncio.run(scenario())
-
-
-def test_typeout_runs_once_then_keeps_shimmering() -> None:
-    """The intro plays, then the word stays animated (as wave) — not frozen."""
-
-    async def scenario() -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            app = ManivelleApp(_agent(Path(tmp), []), "typeout")
+            app = ManivelleApp(_agent(Path(tmp), []))
             async with app.run_test(size=(120, 30)) as pilot:
                 await pilot.pause()
-                settle = banner.settle_frame(banner.wordmark(0))
-                seen = set()
-                for frame in range(settle + 1, settle + 7):
-                    app._frame = frame
-                    seen.add(app._motd())
-                assert len(seen) > 1  # still moving after the intro
-                # and the word is fully revealed by then
+                assert app._motd_timer is not None
+
+    asyncio.run(scenario())
+
+
+def test_the_intro_plays_once_then_the_clock_stops() -> None:
+    """The word types itself out; when it's complete the ticker stands down,
+    so the session doesn't redraw a finished picture every frame."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = ManivelleApp(_agent(Path(tmp), []))
+            async with app.run_test(size=(120, 30)) as pilot:
+                settle = banner.settle_frame(banner.wordmark(app.size.width))
+                app._frame = settle  # the frame before the settle one
+                await pilot.pause()
+                app._tick_motd()  # ... lands on it
+                assert app._motd_timer is None
                 motd = _motd_plain(app)
                 assert banner.BANNER_TAGLINE in motd
+                # the word is fully revealed: no un-typed gaps left
+                assert f"{banner.RESET}{banner.DIM} {banner.RESET}" not in app._motd()
 
     asyncio.run(scenario())
 
