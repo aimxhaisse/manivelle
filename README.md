@@ -200,8 +200,10 @@ streams: headings, **bold**/*italic*/`code`, bullet & numbered lists
 (`- [ ]` checkboxes too), blockquotes, links, horizontal rules, syntax-
 highlighted fenced code, and column-aligned pipe tables. Tool calls show as
 `⚙ bash · <command>` with a bounded, gutter-styled preview of their output
-(errors in red); the renderer is incremental, so streaming text and tool
-blocks always keep their order and never double-space.
+(errors in red); a command too long for the terminal folds onto further rows
+under the same `│` gutter, so it never spills to the left margin. The renderer
+is incremental, so streaming text and tool blocks always keep their order and
+never double-space.
 
 | key | action |
 |---|---|

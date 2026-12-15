@@ -17,9 +17,10 @@ Contents, in the order a turn meets them:
   - the status bar (`ctx_meter`, `rate_stats`, `stats_line`,
     `status_pieces`, `git_branch`): token/throughput/context reporting, also
     used by print mode and line mode;
-  - event styling (`format_tool_call`, `format_tool_result`,
-    `format_thoughts`, `format_block_header`) and `Screen`, the bounded
-    buffer of finished lines, with `render_event` filling it;
+  - event styling (`format_tool_call` — including the wrap that keeps a long
+    command under the gutter — `format_tool_result`, `format_thoughts`,
+    `format_block_header`, `wrap_text`) and `Screen`, the bounded buffer of
+    finished lines, with `render_event` filling it;
   - `run_command` (the /commands, including `/resume`), `PromptHistory`,
     `replay_session` (an old session's log rendered back into the transcript),
     and `Repl`, the widget-free event pipeline;
@@ -68,6 +69,7 @@ from .ansi import (
     RECAP,
     THOUGHT,
     WARN,
+    _char_width,
     _width,
     truncate_to_width,
 )
@@ -262,36 +264,119 @@ def is_error_result(result: str) -> bool:
     return result.startswith(("Error", "Blocked", "Exit code"))
 
 
-def _arg_summary(args: dict[str, Any]) -> str:
-    """One-line, quote-free summary of a tool call's arguments."""
-    if command := str(args.get("command", "")).strip():  # bash: the command is the summary
-        text = command.splitlines()[0]
+# Tool-call headers: arguments follow the ⚙ name inline, and the header wraps
+# at this width (the terminal may be narrower, and then it wraps sooner).
+CALL_HEADER_COLS = 100
+GUTTER_COLS = 6  # the "  ⚙ " / "  │ " prefix every row of a block carries
+ARG_PREVIEW_CHARS = 120  # one argument's value is cut here: a glance, not the payload
+
+
+def _gutter(icon: str, tone: str, cols: int) -> str:
+    """The dim gutter a block's rows share: `  │ `, or just the icon when cramped."""
+    return f"  {tone}{icon}{RESET} " if cols >= GUTTER_COLS else f"  {tone}{icon}{RESET}"
+
+
+def _value_summary(value: Any) -> str:
+    """One argument's value as a single line of plain text.
+
+    Newlines become spaces and the whole value is cut to `ARG_PREVIEW_CHARS`:
+    the header is a glance, not the payload (the tool's result carries the rest).
+    """
+    text = " ".join(str(value).split())
+    return truncate_to_width(text, ARG_PREVIEW_CHARS - 1) + "…" if _width(text) > ARG_PREVIEW_CHARS else text
+
+
+def wrap_text(text: str, width: int) -> list[str]:
+    """Wrap plain text to `width` display columns, breaking on word boundaries.
+
+    Wide (CJK) glyphs count as two columns, and a word longer than the line is
+    broken rather than pushed off the screen. Returns one plain (unstyled) line
+    per row; the caller styles them, so every row can carry the gutter.
+    """
+    if width <= 0:
+        return [text]
+    rows: list[str] = []
+    row = ""
+    row_width = 0
+    for word in text.split():
+        word_width = _width(word)
+        if word_width > width:  # an unbreakable word: cut it to fit
+            for chunk in _chunk(word, width):
+                if row:
+                    rows.append(row)
+                    row, row_width = "", 0
+                rows.append(chunk)
+            continue
+        if row and row_width + 1 + word_width > width:
+            rows.append(row)
+            row, row_width = word, word_width
+            continue
+        row = f"{row} {word}" if row else word
+        row_width += word_width + int(bool(row_width))
+    if row:
+        rows.append(row)
+    return rows or [""]
+
+
+def _chunk(word: str, width: int) -> list[str]:
+    """Cut one over-long word into pieces of at most `width` columns."""
+    chunks: list[str] = []
+    piece, piece_width = "", 0
+    for char in word:
+        char_width = _char_width(char)
+        if piece and piece_width + char_width > width:
+            chunks.append(piece)
+            piece, piece_width = "", 0
+        piece += char
+        piece_width += char_width
+    if piece:
+        chunks.append(piece)
+    return chunks
+
+
+def format_tool_call(call: ToolCall, cols: int = CALL_HEADER_COLS) -> list[str]:
+    """The ⚙ header of a tool invocation, wrapped like the result block.
+
+    The first row carries the icon and the tool name; the arguments follow after
+    a `·` while they fit, and everything that does not fold onto further rows
+    under the same gutter — so a long command reads as one bounded block instead
+    of spilling over to the left margin.
+    """
+    head = f"{DIM}⚙{RESET} {ACCENT}{BOLD}{call.name}{RESET}"
+    args = call.parsed
+    if not args:
+        return [f"  {head}"]
+    # A command is the summary on its own; other tools list their arguments.
+    if command := str(args.get("command", "")).strip():
+        pieces = [_value_summary(command)]
     else:
-        text = ", ".join(
-            f"{key}={value.splitlines()[0] + '…' if isinstance(value, str) and '\n' in value else value}"
-            for key, value in args.items()
-        )
-    if _width(text) > 100:
-        text = truncate_to_width(text, 99) + "…"
-    return text
-
-
-def format_tool_call(call: ToolCall) -> list[str]:
-    """The ⚙ header line for a tool invocation."""
-    head = f"  {DIM}⚙{RESET} {ACCENT}{BOLD}{call.name}{RESET}"
-    if summary := _arg_summary(call.parsed):
-        head += f" {DIM}·{RESET} {DIM}{summary}{RESET}"
-    return [head]
+        pieces = [f"{key}={_value_summary(value)}" for key, value in args.items()]
+    body_width = max(20, cols - GUTTER_COLS)
+    inline_width = body_width - _width(head) - 3  # " ⚙ name · " eats into the first row
+    rows: list[str] = []
+    for index, piece in enumerate(pieces):
+        # Each argument wraps on its own, so `path=` never drags `content=` along.
+        rows.extend(wrap_text(piece, inline_width if index == 0 and inline_width > 0 else body_width))
+    out = [f"  {head} {DIM}·{RESET} {DIM}{rows[0]}{RESET}"]
+    indent = " " * (GUTTER_COLS - _width(f"  {DIM}│{RESET}"))  # line up under the first row's text
+    out += [f"  {DIM}│{RESET}{indent}{DIM}{row}{RESET}" for row in rows[1:]]
+    return out
 
 
 def format_tool_result(result: str, cols: int) -> list[str]:
-    """Tool output as dim gutter lines: a bounded preview, errors in red."""
+    """Tool output as dim gutter lines: a bounded preview, errors in red.
+
+    Lines are cut at the terminal width (the block stays one line per source
+    line — wrapping output would blur where one line ends and the next starts).
+    """
     tone = ERR if is_error_result(result) else DIM
+    body_cols = max(20, cols - GUTTER_COLS)
     lines = result.splitlines() or ["(no output)"]
     shown = lines[:RESULT_PREVIEW_LINES]
-    out = [f"  {tone}│{RESET} {tone}{truncate_to_width(line, max(20, cols - 6))}{RESET}" for line in shown]
+    gutter = _gutter("│", tone, cols)
+    out = [f"  {gutter}{tone}{truncate_to_width(line, body_cols)}{RESET}" for line in shown]
     if len(lines) > len(shown):
-        out.append(f"  {DIM}│ … {len(lines) - len(shown)} more lines{RESET}")
+        out.append(f"  {_gutter('│', DIM, cols)}{DIM}… {len(lines) - len(shown)} more lines{RESET}")
     return out
 
 
@@ -308,9 +393,11 @@ def format_thoughts(text: str, cols: int) -> list[str]:
     """
     tone = THOUGHT
     lines = text.splitlines() or ["(no thoughts)"]
+    gutter = _gutter("│", tone, cols)
+    body_cols = max(20, cols - GUTTER_COLS)
     return [
         format_block_header("💭", "thoughts", tone),
-        *(f"  {tone}│{RESET} {tone}{truncate_to_width(line, max(20, cols - 6))}{RESET}" for line in lines),
+        *(f"  {gutter}{tone}{truncate_to_width(line, body_cols)}{RESET}" for line in lines),
     ]
 
 

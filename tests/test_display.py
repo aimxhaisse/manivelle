@@ -8,9 +8,21 @@ double gap.
 
 from __future__ import annotations
 
+import json
+import re
+
+from manivelle.ansi import _width
 from manivelle.markdown import Markdown
 from manivelle.tui import Screen, format_tool_call, format_tool_result, render_event
 from manivelle.types import TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def strip(line: str) -> str:
+    """A transcript line without its styling."""
+    return ANSI.sub("", line)
 
 
 def _call(name: str, arguments: str) -> ToolCall:
@@ -25,14 +37,45 @@ def test_tool_call_shows_command_not_repr() -> None:
 
 
 def test_tool_call_truncates_long_arguments() -> None:
+    """An absurd value is cut to a preview, wherever it ends up."""
     call = _call("write", '{"path": "a.txt", "content": "' + "x" * 500 + '"}')
-    line = format_tool_call(call)[0]
-    assert "…" in line
+    block = "\n".join(format_tool_call(call))
+    assert "…" in block
+    assert "x" * 200 not in block  # the payload is not dumped into the transcript
 
 
-def test_tool_call_multiline_command_first_line() -> None:
-    call = _call("bash", '{"command": "echo one\\necho two"}')
-    assert "echo one" in format_tool_call(call)[0]
+def test_a_multiline_value_is_one_line() -> None:
+    """Newlines in an argument become spaces: the header never spans rows by itself."""
+    call = _call("edit", '{"path": "a.txt", "old_text": "one\\ntwo", "new_text": "three"}')
+    lines = format_tool_call(call)
+    assert "one two" in lines[1]  # its own row, under the gutter
+    assert "\n" not in lines[0]
+
+
+def test_a_long_command_wraps_under_the_gutter() -> None:
+    """A command too long for the width folds onto guttered rows, never to the margin."""
+    command = "git commit -am " + "'refactor the session layer so every conversation is resumable'"
+    lines = format_tool_call(_call("bash", json.dumps({"command": command})), cols=60)
+    assert len(lines) > 1
+    for line in lines[1:]:
+        assert line.startswith("  ") and "│" in line  # guttered, indented like the block
+        assert _width(line) <= 60
+    assert command.split()[0] in lines[0]  # the first row still leads with the tool
+    body = [strip(line).replace("│", "").strip() for line in lines]
+    whole = " ".join(body[0].split("·", 1)[1].split() + body[1:])
+    assert whole == " ".join(command.split())  # wrapped in full, not truncated
+
+
+def test_a_short_command_stays_on_one_line() -> None:
+    lines = format_tool_call(_call("bash", '{"command": "ls -la"}'))
+    assert len(lines) == 1 and "ls -la" in lines[0]
+
+
+def test_wrapping_respects_wide_characters() -> None:
+    """CJK glyphs count as two columns, so nothing spills past the width."""
+    command = "echo " + "你好世界 " * 20
+    lines = format_tool_call(_call("bash", json.dumps({"command": command})), cols=40)
+    assert all(_width(line) <= 40 for line in lines)
 
 
 def test_tool_result_bounded_preview() -> None:
