@@ -9,8 +9,9 @@ Loop per user message:
 Contents: `Agent` (the loop above, plus tool registration and the two plugin
 hooks — `tool_call`, which may veto or replace a call, and `tool_result`),
 `Stats` (token and throughput accounting, measured over model-request time
-only), the context-window compaction that summarizes old history in place,
-and `DEFAULT_SYSTEM`, extended at startup with any `PI.md`/`AGENT.md` found
+only — it mirrors itself into the session so a resumed run reports its history),
+the context-window compaction that summarizes old history in place, and
+`DEFAULT_SYSTEM`, extended at startup with any `PI.md`/`AGENT.md` found
 in the working directory.
 """
 
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .provider import Provider, ProviderError
-from .session import Session
+from .session import Session, SessionError, find_session
 from .tools import DEFAULT_TOOLS, Tool, ToolContext
 from .types import (
     Compacted,
@@ -61,6 +62,9 @@ class Stats:
 
     Rates are measured over model-request time only (the time spent streaming
     from the provider); idle time while waiting for the user does not count.
+    Counters are mirrored into the session document (`to_dict`/`from_dict`), so
+    a restored session reports what its earlier requests cost; the rates are
+    re-measured and start fresh.
     """
 
     prompt_tokens: int = 0  # billed input: every request's total, cache included
@@ -85,6 +89,30 @@ class Stats:
         self.prompt_tokens_since_last = self.completion_tokens_since_last = 0
         self.turns = self.tool_calls = 0
         self.request_seconds = self.request_in_tps = self.request_out_tps = self.elapsed = 0.0
+
+    def to_dict(self) -> dict[str, float]:
+        """The session's share of the accounting (what is worth persisting)."""
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
+            "turns": self.turns,
+            "tool_calls": self.tool_calls,
+            "elapsed": round(self.elapsed, 3),
+        }
+
+    def from_dict(self, data: dict[str, Any]) -> None:
+        """Restore the persisted counters (anything missing stays at 0)."""
+        self.reset()
+        for name in ("prompt_tokens", "completion_tokens", "cached_tokens", "turns", "tool_calls"):
+            try:
+                setattr(self, name, int(data.get(name) or 0))
+            except (TypeError, ValueError):
+                pass
+        try:
+            self.elapsed = float(data.get("elapsed") or 0.0)
+        except (TypeError, ValueError):
+            pass
 
     @property
     def avg_in_tps(self) -> float:
@@ -125,8 +153,8 @@ class Agent:
     ) -> None:
         self.provider = provider
         self.cwd = cwd or Path.cwd()
-        self.session = session or Session.create(self.cwd / ".manivelle" / "sessions")
-        # Stats belong to this process, so a resumed session starts counting fresh.
+        self._sessions_dir = self.cwd / ".manivelle" / "sessions"
+        self.session = session or Session.create(self._sessions_dir)
         self.stats = Stats()
         self.system = self._build_system(system)
         self.context_window = context_window
@@ -135,18 +163,72 @@ class Agent:
         self.ctx = ToolContext(self.cwd)
         self.tools: dict[str, Tool[Any]] = {}
         self._request_started = time.perf_counter()  # set per model request (see _begin_request)
+        self._stats_dirty = False  # accounting changed since the last write? (see remember)
         self.show_cache_share = True  # show the cached share of input tokens in the UI
         self._hooks: dict[str, list[Callable[..., Any]]] = defaultdict(list)
         for tool in tools if tools is not None else DEFAULT_TOOLS:
             self.register_tool(tool)
+        self.adopt_session(self.session, restore_stats=True)
 
     def register_tool(self, tool: Tool[Any]) -> None:
         self.tools[tool.name] = tool
 
-    def new_session(self) -> None:
-        """Start a fresh session: new JSONL log, reset stats."""
-        self.session = Session.create(self.cwd / ".manivelle" / "sessions")
+    def adopt_session(self, session: Session, *, restore_stats: bool = True) -> Session:
+        """Take over a session: stamp its metadata and load its accounting.
+
+        Called for the initial session and whenever the run switches to another
+        one (`new_session`, `--resume`, `--session`), so the document always
+        describes the conversation it holds — which is what makes it restorable
+        later. Returns the session, so it can be used inline.
+        """
+        self.session = session
+        session.cwd = str(self.cwd)
+        session.model = getattr(self.provider, "model", "") or session.model
+        session.base_url = getattr(self.provider, "base_url", "") or session.base_url
+        if restore_stats:
+            self.stats.from_dict(session.stats)
+        self._stats_dirty = False  # the document already holds these numbers
+        return session
+
+    def remember(self) -> bool:
+        """Persist the run's accounting into the session document.
+
+        Counters live in the same file as the log, so a restored session can
+        report what its history cost. Only a change since the last write is
+        saved (the log itself is written by `append`), which keeps a big
+        session from being rewritten twice per request.
+        """
+        if not self._stats_dirty:
+            return False
+        self._stats_dirty = False
+        self.session.stats = self.stats.to_dict()
+        self.session.save()
+        return True
+
+    def new_session(self) -> Session:
+        """Start a fresh session: new document, reset stats, repaired log behind us."""
+        self.remember()  # the old document keeps its final numbers
+        session = Session.create(self._sessions_dir)
         self.stats.reset()  # fresh conversation: fresh counters and rates
+        self.adopt_session(session, restore_stats=False)
+        return session
+
+    def resume(self, needle: str) -> Session:
+        """Switch to a stored session by id prefix (or path); repair its tail.
+
+        The session in hand is written back first, so switching never loses the
+        accounting or the entries it already holds. An unknown id is reported
+        before anything is switched.
+        """
+        if not needle:
+            raise SessionError("which session? pass an id prefix (see --list) or /resume <id>")
+        session = find_session(self._sessions_dir, needle)
+        if session is None:
+            raise SessionError(f"no session matching {needle!r} in {self._sessions_dir}")
+        self.remember()  # whatever we were doing stays on its own document
+        self.adopt_session(session)
+        session.repair()  # an interrupted turn must not leave dangling tool calls
+        return session
 
     def on(self, event: str, handler: Callable[..., Any]) -> None:
         """Subscribe to a hook: "tool_call" or "tool_result" (see module docs)."""
@@ -197,6 +279,7 @@ class Agent:
             self._measure_request()
             if not usage_seen:  # provider gave no usage: estimate context size
                 self.stats.context_tokens = len(json.dumps(messages)) // 4
+            self.remember()  # this request's tokens are part of the session now
             self.session.append(self._assistant_entry(content, calls, reasoning))
             if not calls:
                 yield TurnDone()
@@ -229,6 +312,7 @@ class Agent:
         """
         cache = _cache_tokens(usage)
         prompt_tokens = usage.prompt_tokens + cache if cache > usage.prompt_tokens else usage.prompt_tokens
+        self._stats_dirty = True
         self.stats.cached_tokens += cache
         self.stats.prompt_tokens += prompt_tokens
         self.stats.completion_tokens += usage.completion_tokens
@@ -294,6 +378,7 @@ class Agent:
         self._measure_request()
         self.session.append({"role": "summary", "content": summary.strip()})
         self.stats.context_tokens = 0  # re-measured on the next request
+        self.remember()
         return summary.strip()
 
     async def _run_tool(self, call: ToolCall) -> str:

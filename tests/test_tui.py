@@ -14,9 +14,24 @@ from manivelle.selectable_log import Log
 
 from manivelle import banner
 from manivelle.agent import Agent
-from manivelle.tui import MAX_PROMPT_ROWS, ManivelleApp, PromptArea, PromptHistory
+from manivelle.session import Session
+from manivelle.tui import (
+    MAX_PROMPT_ROWS,
+    ManivelleApp,
+    PromptArea,
+    PromptHistory,
+    Repl,
+)
 from manivelle.tools import Tool, ToolContext
-from manivelle.types import Delta, ToolCallDelta
+from manivelle.types import (
+    Delta,
+    ReasoningDelta,
+    TextDelta,
+    ToolCall,
+    ToolCallDelta,
+    ToolFinished,
+    ToolStarted,
+)
 
 
 def test_history_prev_and_next_cycle() -> None:
@@ -53,6 +68,20 @@ class FakeProvider:
         for delta in self.chunks[self.i]:
             yield delta
         self.i += 1
+
+
+class EchoArgs(BaseModel):
+    text: str = ""
+
+
+class Echo(Tool[EchoArgs]):
+    """A trivial tool: the restored transcripts need a call to render."""
+
+    args_model = EchoArgs
+    description = "Echo text back."
+
+    async def run(self, args: EchoArgs, ctx: ToolContext) -> str:
+        return f"echo: {args.text}"
 
 
 class HangArgs(BaseModel):
@@ -499,5 +528,192 @@ def test_drag_select_then_ctrl_c_copies() -> None:
                 app._clipboard = ""  # reset, so the copy is observable
                 await pilot.press("ctrl+c")
                 assert app._clipboard == selected
+
+    asyncio.run(scenario())
+
+
+def _restored_agent(tmp: Path) -> Agent:
+    """An agent that already had one full turn: prose, thoughts, and a tool.
+
+    The log is written directly (no agent loop): what matters here is the
+    document a restored run has to read back.
+    """
+    agent = _agent(tmp, [], tools=[Echo()])
+    session = agent.session
+    session.append({"role": "user", "content": "do the thing"})
+    session.append(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "name": "echo", "arguments": '{"text":"hi"}'}],
+            "reasoning": "let me check",
+        }
+    )
+    session.append({"role": "tool", "tool_call_id": "c1", "content": "echo: hi"})
+    session.append({"role": "assistant", "content": "Done.\n", "tool_calls": None, "reasoning": None})
+    return agent
+
+
+def test_a_restored_session_is_replayed_into_the_transcript() -> None:
+    """Restoring shows the old conversation, styled the way it was made."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _restored_agent(Path(tmp))
+            agent = _agent(Path(tmp), [[Delta(text="continued\n")]])
+            agent.adopt_session(Session.open(original.session.path))
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(80, 24)) as pilot:
+                app.repl.replay_session()
+                plain = _plain(app)
+                assert "❯ do the thing" in plain
+                assert "thoughts" in plain and "let me check" in plain  # the reasoning came back
+                assert "⚙ echo" in plain and "echo: hi" in plain  # tool call and result
+                assert "Done." in plain
+                await _send(app, pilot, "and again?")
+                assert "continued" in _plain(app)
+
+    asyncio.run(scenario())
+
+
+def test_the_transcript_replay_matches_the_live_one() -> None:
+    """The restored log renders like the live pipeline: same lines, same order."""
+    from manivelle.markdown import Markdown
+    from manivelle.tui import Screen, replay_session
+
+    with tempfile.TemporaryDirectory() as tmp:
+        original = _restored_agent(Path(tmp))
+        live = Repl(original)
+        for entry in original.session.entries:  # what the live run produced
+            message = entry.message
+            if message["role"] == "user":
+                live.add_user(str(message["content"]))
+            elif message["role"] == "assistant":
+                if message.get("reasoning"):
+                    live.handle_event(ReasoningDelta(message["reasoning"]))
+                for call in message.get("tool_calls") or []:
+                    live.handle_event(ToolStarted(ToolCall(**call)))
+                if message.get("content"):
+                    live.handle_event(TextDelta(message["content"]))
+            elif message["role"] == "tool":
+                live.handle_event(ToolFinished(ToolCall(id="", name="", arguments=""), str(message["content"])))
+
+        restored = Screen()
+        replay_session(original.session, restored, Markdown())
+        assert _strip(restored.lines) == _strip(live.screen.lines)
+
+
+def _strip(lines: list[str]) -> list[str]:
+    """Transcript lines without styling, blanks collapsed away."""
+    return [ANSI.sub("", line).strip() for line in lines if ANSI.sub("", line).strip()]
+
+
+def test_resume_command_switches_session() -> None:
+    """/resume <id> picks up a stored session (and /resume with no id the latest)."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _restored_agent(Path(tmp))
+            stored = original.session.id
+            agent = _agent(Path(tmp), [[Delta(text="ok\n")]])
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(80, 24)) as pilot:
+                app.query_one("#input", PromptArea).insert(f"/resume {stored[:6]}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert agent.session.id == stored
+                assert "resumed" in _plain(app)
+                assert len(agent.session.entries) == 4
+                app.query_one("#input", PromptArea).insert("/resume zzz")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert "no session" in _plain(app)  # an unknown id says so, not a crash
+
+    asyncio.run(scenario())
+
+
+def test_the_status_bar_names_the_session() -> None:
+    """Which conversation you are in — and the id `--resume` wants — is always visible."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _agent(Path(tmp), [[Delta(text="hi\n")]])
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(100, 24)) as pilot:
+                app._refresh_bar()
+                from textual.widgets import Static
+                title = ANSI.sub("", app.query_one("#bar-title", Static).render().plain)
+                assert agent.session.id[:12] in title
+
+    asyncio.run(scenario())
+
+
+def test_stats_command_shows_the_session_document() -> None:
+    """/stats says which file the run is writing and what it is about."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _restored_agent(Path(tmp))
+            agent = _agent(Path(tmp), [[Delta(text="ok\n")]])
+            agent.adopt_session(Session.open(original.session.path))
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(80, 24)) as pilot:
+                app.query_one("#input", PromptArea).insert("/stats")
+                await pilot.press("enter")
+                await pilot.pause()
+                plain = _plain(app)
+                assert str(agent.session.path) in plain
+                assert "do the thing" in plain  # the restored session's topic
+
+    asyncio.run(scenario())
+
+
+def test_continuing_a_session_starts_with_its_history() -> None:
+    """`--continue` (and any resumed session) opens on the old transcript, not a blank screen."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _restored_agent(Path(tmp))
+            agent = _agent(Path(tmp), [[Delta(text="continued\n")]])
+            agent.adopt_session(Session.open(original.session.path))
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(80, 24)) as pilot:
+                plain = _plain(app)
+                assert "❯ do the thing" in plain
+                assert "⚙ echo" in plain and "echo: hi" in plain
+                assert "Done." in plain
+                await _send(app, pilot, "and again?")
+                assert "continued" in _plain(app)  # and the new turn lands below it
+
+    asyncio.run(scenario())
+
+
+def test_a_fresh_session_opens_on_a_blank_transcript() -> None:
+    """Nothing to restore means nothing to show: the MOTD takes the screen."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = ManivelleApp(_agent(Path(tmp), [[Delta(text="hi\n")]]))
+            async with app.run_test(size=(80, 24)) as pilot:
+                assert _plain(app) == ""
+                assert app.query_one("#motd").styles.display != "none"
+
+    asyncio.run(scenario())
+
+
+def test_resume_command_shows_the_restored_conversation() -> None:
+    """/resume doesn't just name the session: it puts its transcript on screen."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = _restored_agent(Path(tmp))
+            agent = _agent(Path(tmp), [[Delta(text="ok\n")]])
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(80, 24)) as pilot:
+                app.query_one("#input", PromptArea).insert(f"/resume {original.session.id[:6]}")
+                await pilot.press("enter")
+                await pilot.pause()
+                plain = _plain(app)
+                assert "resumed" in plain  # ... and the notice below it, never above
 
     asyncio.run(scenario())

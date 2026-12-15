@@ -1,0 +1,126 @@
+"""The line-mode REPL and print mode: what a restored session looks like when
+there is no transcript widget, and how a run picks up its session."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import re
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from manivelle import cli
+from manivelle.agent import Agent
+from manivelle.session import Session
+from manivelle.types import Delta
+
+
+class FakeProvider:
+    model = "fake-model"
+    base_url = "http://localhost:1/v1"
+
+    def __init__(self, chunks: list[list[Delta]]) -> None:
+        self.chunks = chunks
+        self.i = 0
+        self.requests: list[list[dict[str, Any]]] = []
+
+    async def stream(self, messages, tools):
+        self.requests.append(messages)
+        for delta in self.chunks[self.i]:
+            yield delta
+        self.i += 1
+
+
+def _stored_session(directory: Path) -> Session:
+    """A session with one finished turn, as it would be on disk."""
+    session = Session.create(directory / ".manivelle" / "sessions")
+    session.append({"role": "user", "content": "the old question"})
+    session.append({"role": "assistant", "content": "the old answer\n", "tool_calls": None, "reasoning": None})
+    session.stats = {"turns": 1, "prompt_tokens": 42}
+    return session
+
+
+def _agent(directory: Path, chunks: list[list[Delta]] | None = None) -> Agent:
+    provider = FakeProvider(chunks or [])
+    return Agent(provider, cwd=directory, tools=[], session=Session.create(directory / ".manivelle" / "sessions"))
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_print_mode_echoes_a_restored_session(capsys: pytest.CaptureFixture[str]) -> None:
+    """One-shot mode prints the answer; the restored history is for the REPL."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        session = _stored_session(directory)
+        agent = Agent(FakeProvider([[Delta(text="the new answer\n")]]), cwd=directory, session=session, tools=[])
+        asyncio.run(cli.run_prompt(agent, "a new question"))
+        printed = _plain(capsys.readouterr().out)
+        assert "the new answer" in printed
+        assert "the old question" not in printed  # print mode is a pipe: no preamble
+
+
+def test_the_line_repl_starts_with_the_restored_history(capsys: pytest.CaptureFixture[str]) -> None:
+    """A resumed session shows what it already holds before the first prompt."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        agent = _agent(directory)
+        agent.adopt_session(_stored_session(directory))
+        stdin = io.StringIO("/exit\n")
+        with redirect_stdout(io.StringIO()) as captured, _stdin(stdin):
+            asyncio.run(cli.line_repl(agent))
+        printed = _plain(captured.getvalue())
+        assert "❯ the old question" in printed
+        assert "the old answer" in printed
+
+
+def test_resume_in_the_line_repl_shows_the_conversation(capsys: pytest.CaptureFixture[str]) -> None:
+    """/resume picks up a stored session and replays it into the line output."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        stored = _stored_session(directory)
+        agent = _agent(directory)  # looks in <cwd>/.manivelle/sessions, like the CLI
+        stdin = io.StringIO(f"/resume {stored.id[:6]}\n/exit\n")
+        with redirect_stdout(io.StringIO()) as captured, _stdin(stdin):
+            asyncio.run(cli.line_repl(agent))
+        printed = _plain(captured.getvalue())
+        assert "❯ the old question" in printed
+        assert "the old answer" in printed
+        assert "resumed" in printed
+        assert agent.session.id == stored.id  # and the agent is really in that session
+
+
+def test_an_unknown_resume_id_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        agent = _agent(directory)
+        with (
+            redirect_stdout(io.StringIO()) as captured,
+            redirect_stderr(io.StringIO()) as errors,
+            _stdin(io.StringIO("/resume nope\n/exit\n")),
+        ):
+            asyncio.run(cli.line_repl(agent))
+        assert "no session matching" in _plain(errors.getvalue())  # notices go to stderr
+
+
+class _stdin:
+    """Swap sys.stdin for the duration of the block."""
+
+    def __init__(self, stream: io.StringIO) -> None:
+        self.stream = stream
+
+    def __enter__(self) -> None:
+        import sys
+
+        self.saved = sys.stdin
+        sys.stdin = self.stream
+
+    def __exit__(self, *exc: object) -> None:
+        import sys
+
+        sys.stdin = self.saved

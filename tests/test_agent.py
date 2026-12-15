@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+
+import pytest
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,7 @@ class FakeProvider:
 
 
 def make_agent(tmp: Path, provider: FakeProvider, **kwargs: Any) -> Agent:
+    """An agent whose session log lives directly in `tmp` (no `.manivelle/...`)."""
     session = Session.create(tmp)
     return Agent(provider, cwd=tmp, session=session, tools=[Echo()], **kwargs)
 
@@ -342,3 +345,83 @@ def test_sync_loader_rejects_async_setup(tmp_path: Path) -> None:
         assert "setup_plugin" in str(exc)  # points at the async way
     else:
         raise AssertionError("expected ImportError for async setup via sync loader")
+
+
+def test_the_session_document_carries_the_run(tmp_path: Path) -> None:
+    """Everything needed to restore the run is in the file: model identity and
+    accounting included, not just the log."""
+    provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=50, completion_tokens=7))]])
+    agent = make_agent(tmp_path, provider)
+    provider.model, provider.base_url = "some-model", "http://localhost:1/v1"
+    agent.adopt_session(agent.session)
+    collect(agent, "hello")
+
+    document = json.loads(agent.session.path.read_text())
+    assert document["model"] == "some-model"
+    assert document["cwd"] == str(tmp_path)
+    assert document["stats"]["prompt_tokens"] == 50
+    assert document["stats"]["turns"] == 1
+
+
+def test_restoring_a_session_resumes_its_history_and_accounting(tmp_path: Path) -> None:
+    """A second run picks up the stored log *and* what its requests cost."""
+    first = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=50, completion_tokens=7))]])
+    agent = make_agent(tmp_path, first)
+    collect(agent, "hello")
+    path, spent = agent.session.path, agent.stats.prompt_tokens
+
+    second = FakeProvider([[Delta(text="continued")]])
+    restored = Agent(second, cwd=tmp_path, session=Session.open(path), tools=[Echo()])
+    assert restored.stats.prompt_tokens == spent  # the earlier request is still counted
+    events = collect(restored, "and again?")
+    assert isinstance(events[-1], TurnDone)
+    # The model sees the whole old conversation, then the new message.
+    assert [m["role"] for m in second.requests[0]] == ["system", "user", "assistant", "user"]
+    assert second.requests[0][2]["content"] == "hi"
+
+
+def test_resume_switches_to_a_stored_session(tmp_path: Path) -> None:
+    """`resume` finds a stored session by id and takes over its history."""
+    from manivelle.session import SessionError
+
+    directory = tmp_path / ".manivelle" / "sessions"  # where resume looks
+    provider = FakeProvider([[Delta(text="a", usage=Usage(prompt_tokens=10, completion_tokens=1))]])
+    stored = Agent(provider, cwd=tmp_path, tools=[Echo()])
+    collect(stored, "the stored one")
+
+    second = Agent(FakeProvider([[Delta(text="b")]]), cwd=tmp_path, tools=[Echo()])
+    second.resume(stored.session.id[:6])
+    assert second.session.id == stored.session.id
+    assert second.stats.prompt_tokens == 10  # its accounting came along
+    assert len(second.session.entries) == 2
+    with pytest.raises(SessionError):
+        second.resume("nope")
+
+
+def test_new_session_keeps_the_old_document_intact(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [
+            [Delta(text="a", usage=Usage(prompt_tokens=10, completion_tokens=1))],
+            [Delta(text="b", usage=Usage(prompt_tokens=20, completion_tokens=2))],
+        ]
+    )
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "first")
+    old_path = agent.session.path
+    agent.new_session()
+    collect(agent, "second")
+
+    document = json.loads(old_path.read_text())
+    assert document["stats"]["prompt_tokens"] == 10  # the old run's final numbers
+    assert len(document["entries"]) == 2  # the old log is untouched
+    assert len(agent.session.entries) == 2  # the new one is separate
+
+
+def test_a_repaired_log_survives_an_interrupt(tmp_path: Path) -> None:
+    """An interrupted turn must not leave a dangling tool call in the document."""
+    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "x"}')], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+    agent.session.append({"role": "user", "content": "go"})
+    agent.session.append({"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "name": "echo", "arguments": "{}"}]})
+    agent.session.repair()
+    assert agent.session.entries[-1].message["tool_call_id"] == "c1"
