@@ -1,4 +1,9 @@
-"""The transcript log widget: writes, pruning, wrapping, and selection."""
+"""The transcript log widget: writes, pruning, wrapping, and selection.
+
+Covers writing and clearing, tail-anchored scrolling (parked while the
+reader is up, following again at the bottom), wrapping long lines into
+display rows, re-wrapping on resize, and extracting the selected text.
+"""
 
 from __future__ import annotations
 
@@ -22,9 +27,6 @@ class Host(App[None]):
 
     def compose(self):
         yield self._log
-
-
-# ------------------------------------------------------------------- writes
 
 
 def test_write_and_clear() -> None:
@@ -104,9 +106,6 @@ def test_scrolling_up_parks_the_view_until_the_bottom() -> None:
     asyncio.run(scenario())
 
 
-# ---------------------------------------------------------------- wrapping
-
-
 def test_long_lines_wrap_inside_the_view() -> None:
     """A line wider than the view is split into wrapped rows, not cropped."""
 
@@ -125,9 +124,6 @@ def test_long_lines_wrap_inside_the_view() -> None:
             assert joined.startswith("abcdefghij")
 
     asyncio.run(scenario())
-
-
-# ---------------------------------------------------------------- selection
 
 
 def test_get_selection_extracts_the_dragged_text() -> None:
@@ -195,6 +191,7 @@ def test_strips_carry_offsets_so_a_drag_can_find_text() -> None:
             assert offsets[0] == (0, 5)  # (x, y) in log coordinates
 
     asyncio.run(scenario())
+
 
 def test_resize_rewraps_the_transcript() -> None:
     """A narrower terminal re-wraps existing lines and refreshes the size."""

@@ -1,4 +1,18 @@
-"""Core data types: tool calls, provider deltas, and agent events."""
+"""The data types that flow between the provider, the agent, and the UI.
+
+Four groups, in the order data meets them:
+
+  - tool calls: `ToolCall`, a model-requested invocation with raw JSON args;
+  - provider deltas: `Delta` and its parts (`ToolCallDelta`, `Usage`) — one
+    streamed chunk, carrying text, reasoning, a call fragment, or usage;
+  - agent events: the `Event` union the UI consumes (`TextDelta`,
+    `ReasoningDelta`, `ToolStarted`, `ToolFinished`, `Compacted`, `TurnDone`,
+    `Error`), i.e. deltas plus the agent's own milestones;
+  - hooks: `ToolBlocked`, raised by a `tool_call` hook to veto a call.
+
+These are plain dataclasses with no behaviour beyond parsing and formatting
+helpers, so they stay safe to pass around and to serialize into sessions.
+"""
 
 from __future__ import annotations
 
@@ -11,9 +25,6 @@ from typing import Any
 def new_id() -> str:
     """Short unique id, used for sessions and tool calls."""
     return uuid.uuid4().hex[:12]
-
-
-# ---------------------------------------------------------------- tool calls
 
 
 @dataclass(slots=True)
@@ -34,9 +45,6 @@ class ToolCall:
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "arguments": self.arguments}
-
-
-# ----------------------------------------------------------- provider deltas
 
 
 @dataclass(slots=True)
@@ -74,9 +82,6 @@ class Delta:
     reasoning: str = ""
     tool_call: ToolCallDelta | None = None
     usage: Usage | None = None
-
-
-# ------------------------------------------------------------------- events
 
 
 @dataclass(slots=True)
@@ -132,9 +137,6 @@ class Error:
 
 
 Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
-
-
-# -------------------------------------------------------------------- hooks
 
 
 class ToolBlocked(Exception):

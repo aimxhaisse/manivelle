@@ -1,4 +1,10 @@
-"""The MOTD: the wordmark artwork, its color wave, and their fit rules."""
+"""The MOTD: the wordmark artwork, its color wave, and their fit rules.
+
+Covers the fixed artwork (rectangular rows, size selection), the type-out
+intro (left-to-right reveal, clamped head), the wave (it recolors the
+glyphs, never replaces them), the styling of `banner_lines`, the fit
+rules for cramped terminals, and the fact that the banner has no switch.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +25,6 @@ def _plain(line: str) -> str:
 
 def _colors(line: str) -> list[int]:
     return [int(match) for match in COLOR.findall(line)]
-
-
-# ------------------------------------------------------------------- artwork
 
 
 def test_both_wordmarks_are_rectangles() -> None:
@@ -50,9 +53,6 @@ def test_wordmark_picks_the_size_that_fits() -> None:
     assert banner.wordmark(banner.BIG_COLS - 1) is banner.WORDMARK
     assert banner.wordmark(banner.BIG_COLS) is banner.BIG_WORDMARK
     assert banner.wordmark(200) is banner.BIG_WORDMARK  # plenty of room
-
-
-# ------------------------------------------------------------ the type-out intro
 
 
 def test_typeout_reveals_left_to_right() -> None:
@@ -108,9 +108,6 @@ def test_typeout_head_advances_and_clamps() -> None:
     heads = [banner.typeout_head(frame, rows) for frame in range(banner.settle_frame(rows) + 4)]
     assert heads == sorted(heads)  # never retreats
     assert heads[-1] == width  # clamped to the word
-
-
-# ------------------------------------------------------------------- the wave
 
 
 def test_the_wave_keeps_the_artwork_characters() -> None:
@@ -172,9 +169,6 @@ def test_intro_frames_covers_the_intro() -> None:
     assert banner.intro_frames(rows) == banner.settle_frame(rows) + 1
 
 
-# ------------------------------------------------------------------ styling
-
-
 def test_banner_lines_style_the_art_and_the_tagline() -> None:
     lines = banner.banner_lines(0)
     assert len(lines) == len(banner.WORDMARK) + 1  # art rows + tagline
@@ -215,9 +209,6 @@ def test_the_only_banner_is_the_one_rendered() -> None:
     assert "name" not in inspect.signature(banner.banner_lines).parameters
 
 
-# ------------------------------------------------------------------- fitting
-
-
 def test_cramped_terminals_drop_the_art() -> None:
     assert banner.banner_lines(0, cols=banner.MIN_COLS - 1) == []
 
@@ -244,9 +235,6 @@ def test_narrow_terminals_get_the_compact_wordmark() -> None:
 def test_unknown_width_means_no_fit_check() -> None:
     """cols=0 (width unknown) still renders art, at the compact size."""
     assert banner.banner_lines(0, cols=0) == banner.banner_lines(0)
-
-
-# ----------------------------------------------------------------- CLI silence
 
 
 def test_there_is_no_banner_switch_anywhere() -> None:

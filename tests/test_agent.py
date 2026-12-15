@@ -168,6 +168,7 @@ def test_session_persistence_round_trip(tmp_path: Path) -> None:
     reloaded = Session.open(agent.session.path)
     assert [m["content"] for m in reloaded.messages()] == ["hello", "hi"]
 
+
 def test_throughput_rates_are_measured(tmp_path: Path) -> None:
     # Rates come from wall-clock time around the request, so a slow fake
     # provider yields finite rates (and no division by zero).

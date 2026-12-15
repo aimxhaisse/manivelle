@@ -1,4 +1,12 @@
-"""ANSI styling primitives: colors, display-width math, truncation."""
+"""ANSI styling primitives: colors, display-width math, truncation.
+
+Contents: the tone constants shared by the renderers (`BRAND`, `ACCENT`,
+`DIM`/`GREY` for muted and live text, `THOUGHT`/`RECAP` for the side-channel
+blocks, `OK`/`WARN`/`ERR` for status), `ANSI_RE` for stripping escape
+sequences, and the width helpers — `_width` (display columns of a styled
+line, counting wide CJK glyphs as two) and `truncate_to_width` (cut a styled
+string without breaking its escape sequences).
+"""
 
 from __future__ import annotations
 

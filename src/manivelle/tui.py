@@ -9,6 +9,21 @@ here is what Textual can't know about:
   - `ManivelleApp`: a thin shell that drains the pipeline into widgets
     (status bar, transcript log, live line, prompt box) and runs turns;
   - the /commands and the formatting helpers shared with line mode.
+
+Contents, in the order a turn meets them:
+
+  - `Spinner`, `repair_interrupted`: the non-TUI spinner and the session
+    repair that answers tool calls an interrupt left dangling;
+  - the status bar (`ctx_meter`, `rate_stats`, `stats_line`,
+    `status_pieces`, `git_branch`): token/throughput/context reporting, also
+    used by print mode and line mode;
+  - event styling (`format_tool_call`, `format_tool_result`,
+    `format_thoughts`, `format_block_header`) and `Screen`, the bounded
+    buffer of finished lines, with `render_event` filling it;
+  - `run_command` (the /commands), `PromptHistory`, and `Repl`, the
+    widget-free event pipeline;
+  - the widgets: `PromptArea` (the editor box) and `ManivelleApp`, which
+    wires it all together (MOTD, widget sync, input, turns).
 """
 
 from __future__ import annotations
@@ -123,9 +138,6 @@ def repair_interrupted(agent: Agent) -> None:
             agent.session.append({"role": "tool", "tool_call_id": tc["id"], "content": "Interrupted by user."})
 
 
-# ---------------------------------------------------------------- status bar
-
-
 def _fmt_tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
@@ -202,9 +214,6 @@ def status_pieces(agent: Agent, *, cache: bool = True) -> list[str]:
     if s.elapsed:
         pieces.append(_fmt_seconds(s.elapsed))
     return pieces
-
-
-# ------------------------------------------------------------ event styling
 
 RESULT_PREVIEW_LINES = 6  # tool-output lines shown before the "… more" marker
 
@@ -416,9 +425,6 @@ class PromptHistory:
         return self.entries[self.index]
 
 
-# ------------------------------------------------------- event pipeline
-
-
 class Repl:
     """The agent-event pipeline: events in, transcript lines + live fragment out.
 
@@ -439,8 +445,6 @@ class Repl:
         self.recap = False  # current response is a ✦ recap block (tone applied below)
         self.recap_md: Markdown | None = None  # recap-tone renderer while a recap streams
         self.answer_seen = False  # text of the current response has started
-
-    # -- transcript ----------------------------------------------------------
 
     def add_user(self, text: str) -> None:
         """Echo the submitted instruction into the transcript."""
@@ -548,8 +552,6 @@ class Repl:
         self.screen.extend(format_thoughts(text, PREVIEW_COLS))
         self.screen.add("")  # breathing room before the answer/tool block
 
-    # -- turn lifecycle ------------------------------------------------------
-
     async def run_turn(self, text: str) -> None:
         """Drive one agent turn through the pipeline."""
         try:
@@ -579,9 +581,6 @@ class Repl:
         self.screen.extend(self.markdown.flush())
         repair_interrupted(self.agent)
         self.screen.add(f"{DIM}(interrupted){RESET}")
-
-
-# ------------------------------------------------------- textual widgets
 
 
 class PromptArea(TextArea):
@@ -725,8 +724,6 @@ class ManivelleApp(App[None]):
         self._motd_timer = self.set_interval(banner.TYPEOUT_FRAME_SECONDS, self._tick_motd)
         self._settle_at = banner.settle_frame(rows) + 1
 
-    # -- the MOTD -------------------------------------------------------------
-
     def _motd(self) -> str:
         """The startup block: ASCII-art wordmark, tagline, and the run's facts.
 
@@ -773,8 +770,6 @@ class ManivelleApp(App[None]):
             self._motd_timer.stop()  # the intro is over: the word is complete
             self._motd_timer = None
         self._refresh_motd()
-
-    # -- widget sync ---------------------------------------------------------
 
     def _sync(self) -> None:
         """Mirror the pipeline into the widgets: new transcript lines, live line."""
@@ -823,8 +818,6 @@ class ManivelleApp(App[None]):
         right += " · ".join(status_pieces(self.agent, cache=self.agent.show_cache_share))
         bar_title.update(Text.from_ansi(title))
         bar_stats.update(Text.from_ansi(right))
-
-    # -- input ---------------------------------------------------------------
 
     def action_submit(self) -> None:
         area = self.query_one("#input", PromptArea)
@@ -888,8 +881,6 @@ class ManivelleApp(App[None]):
         paste can never eat the transcript.
         """
         event.text_area._fit()
-
-    # -- turns ---------------------------------------------------------------
 
     def _start_turn(self, text: str) -> None:
         if self._turn is not None and not self._turn.is_finished:

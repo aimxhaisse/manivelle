@@ -1,4 +1,9 @@
-"""Markdown renderer and incremental streaming."""
+"""Markdown renderer and incremental streaming.
+
+Checks the rendered output of every supported block and inline form, the
+code highlighter, and the core streaming guarantee: feeding text a
+character at a time emits the same lines as feeding it whole.
+"""
 
 from __future__ import annotations
 
@@ -106,9 +111,6 @@ def test_inline_code_wins_over_emphasis() -> None:
 def test_highlight_code_keywords() -> None:
     out = highlight_code("def f(): return 42")
     assert "def" in out and "\033[" in out  # styled, text intact
-
-
-# ---------------------------------------------------------------- streaming
 
 
 def test_stream_returns_partial_line() -> None:

@@ -8,6 +8,13 @@ blocks destroys the letterforms and turns the word into mush.
 The word types itself out left to right, then settles into the wave, which
 keeps shimmering as the word is finished. This is the one and only banner:
 nothing to select, configure, or disable.
+
+Contents: the artwork constants (`WORDMARK`, `BIG_WORDMARK`, `RAMP`, the
+timing/fit knobs), the frame functions that turn a frame number into colored
+cells (`typeout_art`, `wave_art`, `art_for`), and `banner_lines`, which
+renders those cells into styled terminal lines. The art functions return
+`int | None` cells — a 256-color index, or None for "no ink here" (a space in
+the artwork, or a column the reveal hasn't reached).
 """
 
 from __future__ import annotations
@@ -60,11 +67,6 @@ def wordmark(cols: int = 0) -> tuple[str, ...]:
 def _ramp_at(index: int) -> int:
     """A ramp color, wrapping (the ramp is palindromic, so this is seamless)."""
     return RAMP[index % len(RAMP)]
-
-
-# ------------------------------------------------------------------- artwork
-# Each returns rows of `int | None`: a 256-color index, or None for "no ink
-# here" (a space in the artwork, or a column the reveal hasn't reached).
 
 
 def typeout_head(frame: int, rows: tuple[str, ...] = WORDMARK) -> int:
@@ -127,9 +129,6 @@ def art_for(frame: int, rows: tuple[str, ...] = WORDMARK) -> list[list[int | Non
     if frame > settle_frame(rows):
         return wave_art(frame - settle_frame(rows) - 1, rows)
     return typeout_art(frame, rows)
-
-
-# ------------------------------------------------------------------ rendering
 
 
 def banner_lines(

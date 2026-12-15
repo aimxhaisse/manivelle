@@ -3,6 +3,11 @@
 Each entry is an append-only message record. Entries carry an id (for
 referencing them); the history itself is a single linear log — the messages
 for the next model request are the entries in order.
+
+Contents: `Entry` (an id plus its message dict) and `Session` — `create` for
+a new timestamped log, `open` to resume one, `append` to write, and
+`messages()` to read back the model-compatible view, where a `summary` entry
+written by compaction replaces everything older than it.
 """
 
 from __future__ import annotations
@@ -29,8 +34,6 @@ class Session:
     path: Path
     entries: list[Entry] = field(default_factory=list)
 
-    # -- construction -------------------------------------------------------
-
     @classmethod
     def create(cls, directory: Path) -> Session:
         directory.mkdir(parents=True, exist_ok=True)
@@ -50,16 +53,12 @@ class Session:
                 session.entries.append(Entry(id=data["id"], message=data["message"]))
         return session
 
-    # -- writes ---------------------------------------------------------------
-
     def append(self, message: dict[str, Any]) -> Entry:
         entry = Entry(id=new_id(), message=message)
         self.entries.append(entry)
         with self.path.open("a") as fh:
             fh.write(json.dumps({"id": entry.id, "message": message}) + "\n")
         return entry
-
-    # -- reads ----------------------------------------------------------------
 
     def messages(self) -> list[dict[str, Any]]:
         """Model-compatible messages.
