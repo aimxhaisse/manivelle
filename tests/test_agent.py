@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 
 import pytest
 from pathlib import Path
@@ -384,7 +383,6 @@ def test_resume_switches_to_a_stored_session(tmp_path: Path) -> None:
     """`resume` finds a stored session by id and takes over its history."""
     from manivelle.session import SessionError
 
-    directory = tmp_path / ".manivelle" / "sessions"  # where resume looks
     provider = FakeProvider([[Delta(text="a", usage=Usage(prompt_tokens=10, completion_tokens=1))]])
     stored = Agent(provider, cwd=tmp_path, tools=[Echo()])
     collect(stored, "the stored one")

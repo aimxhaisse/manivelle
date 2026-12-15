@@ -1,8 +1,9 @@
 """Full-screen TUI, built on Textual.
 
 The hand-rolled ANSI renderer (alt screen, raw key parsing, cursor
-placement, editor box) is gone — Textual provides all of that. What stays
-here is what Textual can't know about:
+placement, editor box) is gone — Textual provides all of that, including the
+transcript widget (`RichLog`), the wrapping, the tail-follow, and the prompt
+box. What stays here is what Textual can't know about:
 
   - `Repl`: the agent-event pipeline (markdown streaming, thoughts/recap
     blocks), pure state, no widgets — unit-testable on its own;
@@ -12,15 +13,13 @@ here is what Textual can't know about:
 
 Contents, in the order a turn meets them:
 
-  - `Spinner`, `repair_interrupted`: the non-TUI spinner and the session
-    repair that answers tool calls an interrupt left dangling;
+  - `Spinner`: the non-TUI spinner, used by print mode and the line REPL;
   - the status bar (`ctx_meter`, `rate_stats`, `stats_line`,
     `status_pieces`, `git_branch`): token/throughput/context reporting, also
     used by print mode and line mode;
-  - event styling (`format_tool_call` — including the wrap that keeps a long
-    command under the gutter — `format_tool_result`, `format_thoughts`,
-    `format_block_header`, `wrap_text`) and `Screen`, the bounded buffer of
-    finished lines, with `render_event` filling it;
+  - event styling (`format_tool_call`, `format_tool_result`,
+    `format_thoughts`, `format_block_header`) and `Screen`, the bounded buffer
+    of finished lines, with `render_event` filling it;
   - `run_command` (the /commands, including `/resume`), `PromptHistory`,
     `replay_session` (an old session's log rendered back into the transcript),
     `SessionPicker` (the menu `--resume` without an id opens), and `Repl`, the
@@ -48,13 +47,12 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
-from textual.widgets import DataTable, Static, TextArea
+from textual.widgets import DataTable, RichLog, Static, TextArea
 from textual.timer import Timer
 from textual.worker import Worker
 
 from . import banner
 from .agent import Agent
-from .selectable_log import Log
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .ansi import (
     ACCENT,
@@ -70,8 +68,7 @@ from .ansi import (
     RECAP,
     THOUGHT,
     WARN,
-    _char_width,
-    _width,
+    width,
     truncate_to_width,
 )
 from .markdown import Markdown
@@ -80,10 +77,6 @@ from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolCall, ToolFi
 MAX_BODY_LINES = 1000
 SPINNER_FRAME_SECONDS = 0.15
 MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
-# Truncation cap for block previews (tool output, thoughts): the pipeline is
-# widget-free and doesn't know the terminal width, so it caps absurdly long
-# lines here; Textual wraps everything else at the real width.
-PREVIEW_COLS = 200
 
 HELP = """/help    show this help
 /tools   list registered tools
@@ -93,7 +86,7 @@ HELP = """/help    show this help
 /resume [id]   pick up a stored session (default: the latest)
 /exit    quit (also Ctrl-D)"""
 
-HINT = "enter send · ctrl+j newline · up/down history · ctrl+c interrupt/copy/clear · ctrl+d quit"
+HINT = "enter send · ctrl+j newline · up/down history · ctrl+c interrupt/clear · ctrl+d quit"
 
 
 class Spinner:
@@ -134,11 +127,6 @@ class Spinner:
                 await self._task
         sys.stderr.write("\r\x1b[K")
         sys.stderr.flush()
-
-
-def repair_interrupted(agent: Agent) -> None:
-    """Keep the session valid after an interrupt: answer any dangling tool calls."""
-    agent.session.repair()
 
 
 def _fmt_tokens(n: int) -> str:
@@ -265,16 +253,7 @@ def is_error_result(result: str) -> bool:
     return result.startswith(("Error", "Blocked", "Exit code"))
 
 
-# Tool-call headers: arguments follow the ⚙ name inline, and the header wraps
-# at this width (the terminal may be narrower, and then it wraps sooner).
-CALL_HEADER_COLS = 100
-GUTTER_COLS = 6  # the "  ⚙ " / "  │ " prefix every row of a block carries
 ARG_PREVIEW_CHARS = 120  # one argument's value is cut here: a glance, not the payload
-
-
-def _gutter(icon: str, tone: str, cols: int) -> str:
-    """The dim gutter a block's rows share: `  │ `, or just the icon when cramped."""
-    return f"  {tone}{icon}{RESET} " if cols >= GUTTER_COLS else f"  {tone}{icon}{RESET}"
 
 
 def _value_summary(value: Any) -> str:
@@ -284,64 +263,15 @@ def _value_summary(value: Any) -> str:
     the header is a glance, not the payload (the tool's result carries the rest).
     """
     text = " ".join(str(value).split())
-    return truncate_to_width(text, ARG_PREVIEW_CHARS - 1) + "…" if _width(text) > ARG_PREVIEW_CHARS else text
+    return truncate_to_width(text, ARG_PREVIEW_CHARS - 1) + "…" if width(text) > ARG_PREVIEW_CHARS else text
 
 
-def wrap_text(text: str, width: int) -> list[str]:
-    """Wrap plain text to `width` display columns, breaking on word boundaries.
+def format_tool_call(call: ToolCall) -> list[str]:
+    """The ⚙ header of a tool invocation, one row per argument.
 
-    Wide (CJK) glyphs count as two columns, and a word longer than the line is
-    broken rather than pushed off the screen. Returns one plain (unstyled) line
-    per row; the caller styles them, so every row can carry the gutter.
-    """
-    if width <= 0:
-        return [text]
-    rows: list[str] = []
-    row = ""
-    row_width = 0
-    for word in text.split():
-        word_width = _width(word)
-        if word_width > width:  # an unbreakable word: cut it to fit
-            for chunk in _chunk(word, width):
-                if row:
-                    rows.append(row)
-                    row, row_width = "", 0
-                rows.append(chunk)
-            continue
-        if row and row_width + 1 + word_width > width:
-            rows.append(row)
-            row, row_width = word, word_width
-            continue
-        row = f"{row} {word}" if row else word
-        row_width += word_width + int(bool(row_width))
-    if row:
-        rows.append(row)
-    return rows or [""]
-
-
-def _chunk(word: str, width: int) -> list[str]:
-    """Cut one over-long word into pieces of at most `width` columns."""
-    chunks: list[str] = []
-    piece, piece_width = "", 0
-    for char in word:
-        char_width = _char_width(char)
-        if piece and piece_width + char_width > width:
-            chunks.append(piece)
-            piece, piece_width = "", 0
-        piece += char
-        piece_width += char_width
-    if piece:
-        chunks.append(piece)
-    return chunks
-
-
-def format_tool_call(call: ToolCall, cols: int = CALL_HEADER_COLS) -> list[str]:
-    """The ⚙ header of a tool invocation, wrapped like the result block.
-
-    The first row carries the icon and the tool name; the arguments follow after
-    a `·` while they fit, and everything that does not fold onto further rows
-    under the same gutter — so a long command reads as one bounded block instead
-    of spilling over to the left margin.
+    The icon and tool name lead, the arguments follow after a `·` — a command on
+    its own row, other tools as `key=value`. Wrapping is the log's job: it knows
+    the real width, and pre-cutting here would only disagree with it.
     """
     head = f"{DIM}⚙{RESET} {ACCENT}{BOLD}{call.name}{RESET}"
     args = call.parsed
@@ -352,32 +282,22 @@ def format_tool_call(call: ToolCall, cols: int = CALL_HEADER_COLS) -> list[str]:
         pieces = [_value_summary(command)]
     else:
         pieces = [f"{key}={_value_summary(value)}" for key, value in args.items()]
-    body_width = max(20, cols - GUTTER_COLS)
-    inline_width = body_width - _width(head) - 3  # " ⚙ name · " eats into the first row
-    rows: list[str] = []
-    for index, piece in enumerate(pieces):
-        # Each argument wraps on its own, so `path=` never drags `content=` along.
-        rows.extend(wrap_text(piece, inline_width if index == 0 and inline_width > 0 else body_width))
-    out = [f"  {head} {DIM}·{RESET} {DIM}{rows[0]}{RESET}"]
-    indent = " " * (GUTTER_COLS - _width(f"  {DIM}│{RESET}"))  # line up under the first row's text
-    out += [f"  {DIM}│{RESET}{indent}{DIM}{row}{RESET}" for row in rows[1:]]
-    return out
+    rows = [f"{head} {DIM}·{RESET} {DIM}{pieces[0]}{RESET}", *(f"{DIM}│{RESET} {DIM}{piece}{RESET}" for piece in pieces[1:])]
+    return [f"  {row}" for row in rows]
 
 
-def format_tool_result(result: str, cols: int) -> list[str]:
+def format_tool_result(result: str) -> list[str]:
     """Tool output as dim gutter lines: a bounded preview, errors in red.
 
-    Lines are cut at the terminal width (the block stays one line per source
-    line — wrapping output would blur where one line ends and the next starts).
+    One line per source line — wrapping output would blur where one line ends
+    and the next starts — and only the first `RESULT_PREVIEW_LINES` of them.
     """
     tone = ERR if is_error_result(result) else DIM
-    body_cols = max(20, cols - GUTTER_COLS)
     lines = result.splitlines() or ["(no output)"]
     shown = lines[:RESULT_PREVIEW_LINES]
-    gutter = _gutter("│", tone, cols)
-    out = [f"  {gutter}{tone}{truncate_to_width(line, body_cols)}{RESET}" for line in shown]
+    out = [f"  {DIM}│{RESET}{tone}{line}{RESET}" for line in shown]
     if len(lines) > len(shown):
-        out.append(f"  {_gutter('│', DIM, cols)}{DIM}… {len(lines) - len(shown)} more lines{RESET}")
+        out.append(f"  {DIM}│{RESET}{DIM}… {len(lines) - len(shown)} more lines{RESET}")
     return out
 
 
@@ -386,19 +306,16 @@ def format_block_header(icon: str, label: str, tone: str) -> str:
     return f"  {tone}{icon}{RESET} {tone}{BOLD}{label}{RESET}"
 
 
-def format_thoughts(text: str, cols: int) -> list[str]:
+def format_thoughts(text: str) -> list[str]:
     """Reasoning as a thoughts block: gutter lines in the thought tone.
 
     Like tool output, the block stays colored end to end — the tone never
     falls back to white when the thoughts finish.
     """
-    tone = THOUGHT
     lines = text.splitlines() or ["(no thoughts)"]
-    gutter = _gutter("│", tone, cols)
-    body_cols = max(20, cols - GUTTER_COLS)
     return [
-        format_block_header("💭", "thoughts", tone),
-        *(f"  {gutter}{tone}{truncate_to_width(line, body_cols)}{RESET}" for line in lines),
+        format_block_header("💭", "thoughts", THOUGHT),
+        *(f"  {DIM}│{RESET}{THOUGHT}{line}{RESET}" for line in lines),
     ]
 
 
@@ -418,18 +335,14 @@ class Screen:
 
     Only complete lines live here — half-streamed text stays inside the
     Markdown renderer, so ordering is preserved by construction and every
-    rendered line is fully styled. `serial` counts every line ever added
-    (even after the head is trimmed), which lets the TUI detect that a
-    rebuild is needed instead of mirroring blindly.
+    rendered line is fully styled.
     """
 
     def __init__(self) -> None:
         self.lines: list[str] = []
-        self.serial = 0
 
     def add(self, line: str) -> None:
         self.lines.append(line)
-        self.serial += 1
         del self.lines[:-MAX_BODY_LINES]  # bound memory
 
     def extend(self, lines: list[str]) -> None:
@@ -446,7 +359,7 @@ class Screen:
         self.lines.clear()
 
 
-def render_event(screen: Screen, markdown: Markdown, event: object, cols: int) -> None:
+def render_event(screen: Screen, markdown: Markdown, event: object) -> None:
     """Turn one agent event into transcript lines.
 
     Spacing rules, minimal by design:
@@ -468,7 +381,7 @@ def render_event(screen: Screen, markdown: Markdown, event: object, cols: int) -
         screen.blank_before()
         screen.extend(format_tool_call(event.call))
     elif isinstance(event, ToolFinished):
-        screen.extend(format_tool_result(event.result, cols))
+        screen.extend(format_tool_result(event.result))
         screen.add("")  # breathing room before the model's next words
     elif isinstance(event, Compacted):
         screen.blank_before()
@@ -492,7 +405,7 @@ def echo_user(content: object, screen: Screen) -> None:
     screen.add("")  # breathing room between the instruction and the reply
 
 
-def replay_session(session: Session, screen: Screen, markdown: Markdown, cols: int = PREVIEW_COLS) -> None:
+def replay_session(session: Session, screen: Screen, markdown: Markdown) -> None:
     """Rebuild the transcript of a stored session into `screen`.
 
     Used when a run picks up an old session. The log holds everything that was
@@ -513,14 +426,14 @@ def replay_session(session: Session, screen: Screen, markdown: Markdown, cols: i
             continue
         if role == "tool":
             # Tool results follow their call, which renders the header itself.
-            screen.extend(format_tool_result(str(message.get("content") or ""), cols))
+            screen.extend(format_tool_result(str(message.get("content") or "")))
             screen.add("")
             continue
         if role != "assistant":
             continue
         if reasoning := message.get("reasoning"):
             screen.blank_before()
-            screen.extend(format_thoughts(str(reasoning), cols))
+            screen.extend(format_thoughts(str(reasoning)))
             screen.add("")
         if message.get("tool_calls"):
             for call in message["tool_calls"]:
@@ -696,7 +609,7 @@ class Repl:
         # still in flight must land *before* the block, otherwise the next
         # streamed line gets spliced onto it ("about this" + "checking").
         self._close_live_line()
-        render_event(self.screen, self.markdown, event, PREVIEW_COLS)
+        render_event(self.screen, self.markdown, event)
 
     def _close_live_line(self) -> None:
         """Commit the half-streamed line so a block can follow it cleanly.
@@ -747,7 +660,7 @@ class Repl:
         if not text:
             return
         self.screen.blank_before()
-        self.screen.extend(format_thoughts(text, PREVIEW_COLS))
+        self.screen.extend(format_thoughts(text))
         self.screen.add("")  # breathing room before the answer/tool block
 
     def replay_session(self) -> None:
@@ -787,7 +700,7 @@ class Repl:
         """After a cancelled turn: repair the session and say so."""
         self._end_thoughts()
         self.screen.extend(self.markdown.flush())
-        repair_interrupted(self.agent)
+        self.agent.session.repair()
         self.screen.add(f"{DIM}(interrupted){RESET}")
 
 
@@ -877,16 +790,16 @@ class ManivelleApp(App[None]):
     #bar-title { width: 1fr; }
     #bar-stats { width: auto; }
     #motd { height: auto; }
-    /* No scrollbar: the tail is always visible, and scrolling up parks the
-       view (the scrollbar-gutter would otherwise steal two columns). */
-    #log { height: 1fr; overflow-y: auto; scrollbar-size: 0 0; }
+    /* The tail is always visible; `anchor()` parks the view when the reader
+       scrolls up and follows again when they scroll back to the bottom. */
+    #log { height: 1fr; overflow-y: auto; }
     #live { height: auto; display: none; }
     #hint { height: 1; color: $text-muted; }
     #input { height: 3; border: round $accent; }  /* +2: the border rows */
     """
 
     BINDINGS = [
-        Binding("ctrl+c", "interrupt", "interrupt / copy / clear", priority=True),
+        Binding("ctrl+c", "interrupt", "interrupt / clear", priority=True),
         Binding("ctrl+d", "exit_app", "quit", priority=True),
     ]
 
@@ -899,7 +812,6 @@ class ManivelleApp(App[None]):
         self._frame = 0  # MOTD animation frame
         self._settle_at = 0  # the frame at which the intro is over (see _start_motd_timer)
         self._sent = 0  # transcript lines already written to the log
-        self._seen = 0  # Screen.serial at the last sync
         self._busy = False
         self._pending: list[str] = []  # prompts submitted mid-turn, run after it
         self._turn: Worker | None = None
@@ -910,7 +822,7 @@ class ManivelleApp(App[None]):
             yield Static("", id="bar-title", markup=False)
             yield Static("", id="bar-stats", markup=False)
         yield Static("", id="motd", markup=False)
-        yield Log(id="log", max_lines=MAX_BODY_LINES, wrap=True)
+        yield RichLog(id="log", max_lines=MAX_BODY_LINES, wrap=True, markup=False, auto_scroll=False)
         yield Static("", id="live", markup=False)
         yield PromptArea(id="input", placeholder="ask manivelle…  (/help)")
         yield Static(HINT, id="hint", markup=False)
@@ -919,6 +831,9 @@ class ManivelleApp(App[None]):
         self.repl.on_update = self._sync
         if self.agent.session.entries:
             self.repl.replay_session()  # a continued session starts with its own history
+        # Textual's own tail-follow: the log stays pinned to the bottom until
+        # the reader scrolls up, and follows again when they come back down.
+        self.query_one("#log", RichLog).anchor()
         self._sync()
         self._refresh_bar()
         self.query_one("#input", PromptArea).focus()
@@ -984,26 +899,21 @@ class ManivelleApp(App[None]):
     def _sync(self) -> None:
         """Mirror the pipeline into the widgets: new transcript lines, live line."""
         try:
-            log = self.query_one("#log", Log)
+            log = self.query_one("#log", RichLog)
             live = self.query_one("#live", Static)
         except NoMatches:
             return  # the app is shutting down
         screen = self.repl.screen
         fresh = screen.lines[self._sent:]
-        # The transcript can shrink under us (TurnDone trims trailing blanks)
-        # or trim its head (MAX_BODY_LINES); either way a rebuild is the answer.
-        if len(screen.lines) < self._sent or screen.serial - self._seen > len(fresh):
+        # The transcript can shrink under us (TurnDone trims trailing blanks,
+        # MAX_BODY_LINES prunes the head); either way a rebuild is the answer.
+        if len(screen.lines) < self._sent:
             log.clear()
             fresh = screen.lines
             self._sent = 0
-        # No follow-the-tail bookkeeping here: the log is *anchored* (see
-        # selectable_log.Log), so Textual's compositor pins the view to the
-        # bottom while new lines arrive, releases it when the reader scrolls
-        # up, and re-anchors when they come back down.
         for line in fresh:
             log.write(Text.from_ansi(line))
         self._sent = len(screen.lines)
-        self._seen = screen.serial
         if self.repl.live:
             # The live line *is* the tail while something streams, so the view
             # follows it: the thoughts and the half-written answer stay on screen.
@@ -1051,11 +961,6 @@ class ManivelleApp(App[None]):
     def action_interrupt(self) -> None:
         if self._turn is not None and not self._turn.is_finished:
             self._turn.cancel()
-            return
-        # ctrl+c doubles as "copy" while text is selected in the transcript;
-        # only when nothing is selected does it clear the prompt.
-        if (selected := self.screen.get_selected_text()) is not None:
-            self.copy_to_clipboard(selected)
             return
         self.query_one("#input", PromptArea).text = ""
         self.history.index = -1
@@ -1145,9 +1050,8 @@ class SessionPicker(App[None]):
 
     def compose(self) -> ComposeResult:
         yield Static(f"resume a session · {len(self.infos)} stored", id="picker-title")
-        # The table sizes its own columns to the content; the widest cell (the
-        # topic) decides the width, and a narrow terminal clips it (see
-        # `_on_resize`, which drops the topic column before the facts).
+        # The table sizes its own columns to the content and scrolls sideways
+        # when they do not fit, so the identifying columns stay reachable.
         table = DataTable(id="picker", cursor_type="row", zebra_stripes=True)
         table.add_column("session")
         table.add_column("when")
@@ -1160,27 +1064,6 @@ class SessionPicker(App[None]):
 
     def on_mount(self) -> None:
         self.query_one("#picker", DataTable).focus()
-
-    def _on_resize(self, event: events.Resize) -> None:
-        """A narrower terminal drops the topic column instead of squeezing the facts.
-
-        The table sizes its columns to their content, so on a small terminal the
-        *first* columns would be the ones clipped — and those identify the
-        session. Here the least important column goes first, and only when it
-        genuinely does not fit: a column's render width already carries the
-        cursor and the cell padding, so the widths can be compared as they are.
-        """
-        table = self.query_one("#picker", DataTable)
-        columns = table.ordered_columns  # the Column objects, in display order
-        widths = [column.get_render_width(table) for column in columns]
-        # The widget's own size can still be 0 on the first resize (before it is
-        # laid out), so the app's size is the floor; minus the table's border.
-        room = max(table.size.width, event.size.width) - 2
-        if not widths or sum(widths) <= room:
-            return  # everything fits: leave the table alone
-        if len(columns) > 1:
-            table.remove_column(columns[-1].key)
-            self._on_resize(event)  # ... and re-check what is left
 
     @on(DataTable.RowSelected)
     def _chosen(self, event: DataTable.RowSelected) -> None:

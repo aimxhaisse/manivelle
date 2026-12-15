@@ -3,7 +3,7 @@
 Contents: the tone constants shared by the renderers (`BRAND`, `ACCENT`,
 `DIM`/`GREY` for muted and live text, `THOUGHT`/`RECAP` for the side-channel
 blocks, `OK`/`WARN`/`ERR` for status), `ANSI_RE` for stripping escape
-sequences, and the width helpers — `_width` (display columns of a styled
+sequences, and the width helpers — `width` (display columns of a styled
 line, counting wide CJK glyphs as two) and `truncate_to_width` (cut a styled
 string without breaking its escape sequences).
 """
@@ -30,18 +30,18 @@ UNDERLINE = "\033[4m"
 ANSI_RE = re.compile(r"\033\[[0-9;?]*[a-zA-Z]")
 
 
-def _char_width(ch: str) -> int:
+def char_width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
-def _width(line: str) -> int:
+def width(line: str) -> int:
     """Display width of a (possibly ANSI-styled) line."""
-    return sum(_char_width(ch) for ch in ANSI_RE.sub("", line))
+    return sum(char_width(ch) for ch in ANSI_RE.sub("", line))
 
 
-def truncate_to_width(s: str, width: int) -> str:
-    """ANSI-aware hard truncation to `width` display columns."""
-    if _width(s) <= width:
+def truncate_to_width(s: str, cols: int) -> str:
+    """ANSI-aware hard truncation to `cols` display columns."""
+    if width(s) <= cols:
         return s
     out = ""
     w = 0
@@ -51,8 +51,8 @@ def truncate_to_width(s: str, width: int) -> str:
             out += m.group()
             i = m.end()
             continue
-        cw = _char_width(s[i])
-        if w + cw > width:
+        cw = char_width(s[i])
+        if w + cw > cols:
             break
         out += s[i]
         w += cw

@@ -7,7 +7,7 @@ character at a time emits the same lines as feeding it whole.
 
 from __future__ import annotations
 
-from manivelle.ansi import ANSI_RE, _width
+from manivelle.ansi import ANSI_RE, width
 from manivelle.markdown import Markdown, highlight_code, render_inline
 
 DOC = """\
@@ -93,7 +93,7 @@ def test_lists_quotes_hr() -> None:
 def test_table_alignment() -> None:
     lines = render("| a | bcd |\n|---|---|\n| xyz | 1 |\n")
     assert any("\033[1m" in line for line in lines)  # header row is bold
-    rows = [_width(ANSI_RE.sub("", line)) for line in lines if "│" in line]
+    rows = [width(ANSI_RE.sub("", line)) for line in lines if "│" in line]
     assert len(set(rows)) == 1  # every row shares one display width
 
 

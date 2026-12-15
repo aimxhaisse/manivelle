@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from manivelle import banner, cli
-from manivelle.ansi import _width
+from manivelle.ansi import width
 
 ANSI = re.compile(r"\033\[[0-9;?]*[a-zA-Z]")
 COLOR = re.compile(r"\033\[38;5;(\d+)m")
@@ -227,7 +227,7 @@ def test_narrow_terminals_get_the_compact_wordmark() -> None:
     assert compact >= banner.MIN_COLS  # ... and it's above the art floor
     lines = [_plain(line) for line in banner.banner_lines(0, cols=compact)]
     assert lines
-    assert max(map(_width, lines)) <= compact  # everything fits
+    assert max(map(width, lines)) <= compact  # everything fits
     assert banner.BANNER_TAGLINE in lines[-1]
     assert any("|" in line for line in lines)  # the compact artwork was drawn
 
