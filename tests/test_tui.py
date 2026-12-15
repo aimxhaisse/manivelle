@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 from textual import events
+from textual.widgets import ListView
 from manivelle.selectable_log import Log
 
 from manivelle import banner
@@ -21,8 +22,10 @@ from manivelle.tui import (
     PromptArea,
     PromptHistory,
     Repl,
+    SessionPicker,
 )
 from manivelle.tools import Tool, ToolContext
+from manivelle.ansi import _width
 from manivelle.types import (
     Delta,
     ReasoningDelta,
@@ -717,3 +720,75 @@ def test_resume_command_shows_the_restored_conversation() -> None:
                 assert "resumed" in plain  # ... and the notice below it, never above
 
     asyncio.run(scenario())
+
+
+def _infos(tmp: Path, *titles: str) -> list:
+    """Session summaries for the picker, newest first, as `list_sessions` yields them."""
+    from manivelle.session import list_sessions
+
+    for title in titles:
+        session = Session.create(tmp / ".manivelle" / "sessions")
+        session.append({"role": "user", "content": title})
+        session.save()
+    return list_sessions(tmp / ".manivelle" / "sessions")
+
+
+def test_the_picker_chooses_with_the_arrow_keys() -> None:
+    """up/down move the cursor, enter opens the session under it."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infos = _infos(Path(tmp), "the first", "the second", "the third")
+            app = SessionPicker(infos)
+            async with app.run_test(size=(90, 12)) as pilot:
+                picker = app.query_one("#picker", ListView)
+                await pilot.press("down")
+                await pilot.pause()
+                assert picker.index == 1  # the cursor moves
+                await pilot.press("enter")
+                await pilot.pause()
+                assert app.chosen is infos[1]
+
+    asyncio.run(scenario())
+
+
+def test_the_picker_can_be_cancelled() -> None:
+    """esc means "take the latest", which the caller reads as no choice."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infos = _infos(Path(tmp), "only one")
+            app = SessionPicker(infos)
+            async with app.run_test(size=(90, 12)) as pilot:
+                await pilot.press("escape")
+                await pilot.pause()
+                assert app.chosen is None
+
+    asyncio.run(scenario())
+
+
+def test_a_picker_row_fits_the_terminal() -> None:
+    """Rows are one line each: the topic gives way first, the facts never do."""
+    from manivelle.session import SessionInfo
+    from manivelle.tui import session_row
+
+    info = SessionInfo(
+        path=Path("x.json"),
+        id="bcb661dbf84c",
+        created="2026-12-15T18:02:00+00:00",
+        model="model-3",
+        entries=137,
+        turns=42,
+        prompt_tokens=123_456,
+        title="Ok let's make sure sessions are properly implemented and restorable",
+    )
+    room = 104  # the content width: the border and the cursor's cell, as the picker passes it
+    wide, narrow = _strip_style(session_row(info, room)), _strip_style(session_row(info, 55))
+    assert "restorable" not in wide and "restorable" not in narrow  # the topic is cut
+    assert "137 entries" in narrow and "bcb661dbf84c" in narrow  # the facts survive
+    assert "\n" not in wide + narrow
+    assert _width(session_row(info, room)) <= room + 2  # the highlight cursor needs its cell
+
+
+def _strip_style(line: str) -> str:
+    return ANSI.sub("", line)

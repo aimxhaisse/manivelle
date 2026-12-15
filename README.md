@@ -79,9 +79,14 @@ complete document; a crash can't leave a half-written entry.
 ```bash
 manivelle --list                    # stored sessions, most recent first
 manivelle --continue                # the most recent one
+manivelle --resume                  # a menu: pick one with up/down, enter to open
 manivelle --resume 3fd7027b3b42     # a specific one (id prefix or path)
 manivelle --session path/to/file.json
 ```
+
+The menu is a Textual list — one row per session (id, when, model, size, and
+what it was about), esc takes the most recent. With stdout piped there is no
+menu to draw, so the list is printed and an id is read instead.
 
 Resuming restores the whole conversation: the model sees the earlier messages,
 the accounting continues where it left off, and the transcript is replayed —

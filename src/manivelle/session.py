@@ -200,11 +200,16 @@ class Session:
 
     def title(self, width: int = PREVIEW_CHARS) -> str:
         """A one-line description for lists: the last thing the user asked."""
-        text = " ".join(self.last_user_message().split())
-        return text[: width - 1] + "…" if len(text) > width else text or "(empty)"
+        return one_line(self.last_user_message(), width) or "(empty)"
 
     def __str__(self) -> str:
         return f"Session({self.path.name}, {len(self.entries)} entries)"
+
+
+def one_line(text: str, width: int = PREVIEW_CHARS) -> str:
+    """`text` folded onto one line, cut to `width` display columns (an ellipsis if cut)."""
+    flat = " ".join(text.split())
+    return flat[: width - 1] + "…" if len(flat) > width else flat
 
 
 def provider_message(message: dict[str, Any]) -> dict[str, Any]:

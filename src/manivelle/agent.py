@@ -312,7 +312,7 @@ class Agent:
         """
         cache = _cache_tokens(usage)
         prompt_tokens = usage.prompt_tokens + cache if cache > usage.prompt_tokens else usage.prompt_tokens
-        self._stats_dirty = True
+        self._stats_dirty = True  # the document's copy is stale until remember()
         self.stats.cached_tokens += cache
         self.stats.prompt_tokens += prompt_tokens
         self.stats.completion_tokens += usage.completion_tokens
@@ -327,6 +327,7 @@ class Agent:
         none leaves the rate at 0 (tokens are still counted, context estimated).
         """
         seconds = time.perf_counter() - self._request_started
+        self._stats_dirty = True  # the request took time: the totals moved
         self.stats.request_seconds = seconds
         self.stats.request_in_tps = self.stats.prompt_tokens_since_last / seconds if seconds > 0 else 0.0
         self.stats.request_out_tps = self.stats.completion_tokens_since_last / seconds if seconds > 0 else 0.0

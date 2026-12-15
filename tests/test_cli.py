@@ -124,3 +124,44 @@ class _stdin:
         import sys
 
         sys.stdin = self.saved
+
+def _args(*argv: str) -> Any:
+    return cli.build_parser().parse_args(list(argv))
+
+
+def test_resume_without_an_id_asks_the_picker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--resume` with no id offers a choice; the picked session is the one resumed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        _stored_session(directory)  # another stored session, so there is a choice
+        wanted = _stored_session(directory)
+        monkeypatch.setattr(cli, "sessions_dir", lambda: directory / ".manivelle" / "sessions")
+        offered: list[list] = []
+
+        def fake_choose(infos: list) -> Any:
+            offered.append(infos)
+            return wanted  # whichever one the reader picked
+
+        monkeypatch.setattr(cli, "choose_session", fake_choose)
+        args = _args("--resume", "")
+        agent = Agent(FakeProvider([]), cwd=directory, tools=[])
+        chosen = cli.pick_for(args, cli.sessions_dir())
+        assert len(offered) == 1 and len(offered[0]) == 2  # every stored session offered
+        assert chosen is wanted  # the choice goes back untouched
+        agent.resume(chosen.id)
+        assert agent.session.id == wanted.id
+
+
+def test_an_id_is_never_asked_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        _stored_session(directory)
+        monkeypatch.setattr(cli, "sessions_dir", lambda: directory / ".manivelle" / "sessions")
+        monkeypatch.setattr(cli, "choose_session", lambda infos: pytest.fail("should not ask"))
+        assert cli.pick_for(_args("--resume", "abc123"), cli.sessions_dir()) is None
+
+
+def test_no_resume_flag_needs_no_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        monkeypatch.setattr(cli, "choose_session", lambda infos: pytest.fail("should not ask"))
+        assert cli.pick_for(_args(), Path(tmp) / "sessions") is None

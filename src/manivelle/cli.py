@@ -5,10 +5,11 @@ Contents: `build_parser` and `make_agent` (flags, config file, env vars, and
 plugin discovery combined into a ready `Agent` — precedence is CLI flag >
 env var > config file > default), `resolve_session`/`sessions_dir` for which
 conversation a run picks up (`--session`, `--resume`, `--continue`, or new),
-`print_session_log` for echoing a restored session in line mode, `run_prompt`
-for one-shot print mode
-(raw markdown on stdout so pipes stay clean, notices on stderr), and
-`line_repl`/`print_event` for the fallback REPL used when stdout is piped.
+`print_session_log` for echoing a restored session in line mode, `pick_for` /
+`choose_session` for the menu `--resume` without an id opens, `run_prompt` for
+one-shot print mode (raw markdown on stdout so pipes stay clean, notices on
+stderr), and `line_repl`/`print_event` for the fallback REPL used when stdout
+is piped.
 `main` is the console-script entry point.
 """
 
@@ -29,7 +30,7 @@ from .ansi import DIM, PROMPT, RED, RESET, BOLD, THOUGHT
 from .markdown import Markdown
 from .plugins import discover, load_plugin
 from .provider import OpenAIProvider, ProviderError
-from .session import Session, SessionError, latest_session
+from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .tui import (
     HELP,
     Screen,
@@ -63,7 +64,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--session", type=Path, metavar="FILE", help="continue a session file (.json, or an older .jsonl log)"
     )
     parser.add_argument("--continue", action="store_true", dest="continue_", help="continue the most recent session")
-    parser.add_argument("--resume", metavar="ID", help="resume a stored session by id prefix (see --list)")
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="",  # `--resume` with no value: choose from the stored sessions
+        default=None,
+        metavar="ID",
+        help="resume a session by id prefix, or choose from a menu when given no id",
+    )
     parser.add_argument("--list", action="store_true", dest="list_sessions", help="list stored sessions and exit")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="override the system prompt")
     return parser
@@ -109,11 +117,12 @@ def resolve_session(args: argparse.Namespace, agent: Agent) -> Session:
 
     The agent exists already, because the model identity is what gets stamped
     into the document; `--resume` swaps the session it carries for the stored
-    one and picks up its accounting (see `Agent.resume`).
+    one and picks up its accounting (see `Agent.resume`). An id-less `--resume`
+    is settled by the picker in `main` before the run starts.
     """
     directory = sessions_dir()
     if args.resume:
-        return agent.resume(args.resume)
+        return agent.resume(args.resume)  # an id: found in this project's sessions
     if args.session:
         return agent.adopt_session(Session.open(args.session))
     if args.continue_:
@@ -257,13 +266,53 @@ async def repl(agent: Agent) -> None:
         await line_repl(agent)
 
 
+def pick_for(args: argparse.Namespace, directory: Path) -> SessionInfo | None:
+    """The session `--resume` (with no id) should pick up, or None when it names one.
+
+    The menu needs a terminal; with stdout piped, the list is printed and an id
+    is read instead, so the choice works in a script too. Cancelling means "the
+    most recent one" — what `--continue` does.
+    """
+    if args.resume is None or args.resume.strip():  # nothing to choose, or an id was given
+        return None
+    infos = list_sessions(directory)
+    if not infos:
+        sys.exit(f"manivelle: --resume but no sessions found in {directory}")
+    return choose_session(infos) or infos[0]  # cancelled: the most recent one
+
+
+def choose_session(infos: list[SessionInfo]) -> SessionInfo | None:
+    """The picker for `--resume` without an id: a menu on a terminal, the list when piped.
+
+    Piped stdout gets the plain list plus a question, so the choice still works
+    through a pipe (and in scripts) instead of drawing a TUI nobody sees.
+    """
+    if not sys.stdout.isatty():
+        print_sessions(sessions_dir())
+        try:
+            answer = input(f"{DIM}resume which id (enter = latest)?{RESET} ").strip()
+        except EOFError:  # nothing to read: take the most recent one
+            return infos[0]
+        for info in infos:  # an exact id, a prefix, or nothing at all
+            if not answer or info.id.startswith(answer):
+                return info
+        sys.exit(f"manivelle: no session matching {answer!r}")
+    from .tui import pick_session  # textual only where a menu can be drawn
+
+    return asyncio.run(pick_session(infos))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    directory = sessions_dir()
     if args.list_sessions:
-        print_sessions(sessions_dir())
+        print_sessions(directory)
         return
     cfg = load_config(args.config)
     agent = make_agent(args, cfg)
+    if args.resume is not None and not args.resume.strip():  # no id: ask which one
+        chosen = pick_for(args, directory)
+        agent.resume(chosen.id)  # the same road as `--resume <id>`: adopt and repair
     try:
         if args.prompt:
             asyncio.run(run_prompt(agent, args.prompt))
