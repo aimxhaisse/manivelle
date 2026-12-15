@@ -362,7 +362,7 @@ class Agent:
         messages = self.session.messages()
         if len(messages) <= self.compact_keep:
             return None
-        old, recent = messages[: -self.compact_keep], messages[-self.compact_keep :]
+        old = messages[: -self.compact_keep]
         transcript = "\n".join(f"{m['role']}: {m.get('content') or ''}" for m in old)
         summary = ""
         self._begin_request()

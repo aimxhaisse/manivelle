@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 
-from .ansi import ACCENT, BOLD, BRAND, DIM, RESET, UNDERLINE, _width
+from .ansi import ACCENT, BOLD, BRAND, DIM, RESET, UNDERLINE, width
 
 _INLINE_RE = re.compile(
     r"`(?P<code>[^`\n]+)`"  # `code`
@@ -215,13 +215,13 @@ class Markdown:
         cells = [[render_inline(c) for c in row] for row, sep in zip(parsed, is_sep) if not sep]
         if not cells:
             return []
-        widths = [max(_width(row[i]) for row in cells if i < len(row)) for i in range(max(map(len, cells)))]
+        widths = [max(width(row[i]) for row in cells if i < len(row)) for i in range(max(map(len, cells)))]
         out = [f"{DIM}{'─' * (sum(widths) + 3 * len(widths) + 1)}{RESET}"]
         for n, row in enumerate(cells):
             body = ""
             for i, w in enumerate(widths):
                 cell = row[i] if i < len(row) else ""
-                body += f" {cell}{' ' * (w - _width(cell))} "
+                body += f" {cell}{' ' * (w - width(cell))} "
             style = BOLD if n == 0 else ""
             out.append(f"{DIM}│{RESET}{style}{body}{RESET}")
         return out

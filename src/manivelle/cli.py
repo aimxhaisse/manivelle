@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import shutil
 import sys
 import tomllib
 from pathlib import Path
@@ -169,7 +168,6 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
 
 def print_event(event: object, markdown: Markdown) -> None:
     """Print one agent event to the terminal with the shared styling."""
-    cols = shutil.get_terminal_size().columns
     if isinstance(event, TextDelta):
         for line in markdown.feed(event.text):
             print(line)
@@ -179,7 +177,7 @@ def print_event(event: object, markdown: Markdown) -> None:
     elif isinstance(event, ToolStarted):
         print("\n".join(format_tool_call(event.call)))
     elif isinstance(event, ToolFinished):
-        for line in format_tool_result(event.result, cols):
+        for line in format_tool_result(event.result):
             print(line)
         print()  # breathing room before the model's next words
     elif isinstance(event, Compacted):

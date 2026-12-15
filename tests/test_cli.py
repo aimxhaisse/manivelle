@@ -100,7 +100,7 @@ def test_an_unknown_resume_id_is_reported(capsys: pytest.CaptureFixture[str]) ->
         directory = Path(tmp)
         agent = _agent(directory)
         with (
-            redirect_stdout(io.StringIO()) as captured,
+            redirect_stdout(io.StringIO()),
             redirect_stderr(io.StringIO()) as errors,
             _stdin(io.StringIO("/resume nope\n/exit\n")),
         ):

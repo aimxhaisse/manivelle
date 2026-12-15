@@ -21,7 +21,6 @@ src/manivelle/
   ansi.py       colors, display-width math, truncation
   tui.py        full-screen TUI: Textual app + the agent-event pipeline
   banner.py     the MOTD wordmark and its type-out intro
-  selectable_log.py  the transcript widget: scrollable, selectable, copyable
   cli.py        argument parsing, print mode, line-mode REPL
 ```
 
@@ -207,10 +206,9 @@ streams: headings, **bold**/*italic*/`code`, bullet & numbered lists
 (`- [ ]` checkboxes too), blockquotes, links, horizontal rules, syntax-
 highlighted fenced code, and column-aligned pipe tables. Tool calls show as
 `⚙ bash · <command>` with a bounded, gutter-styled preview of their output
-(errors in red); a command too long for the terminal folds onto further rows
-under the same `│` gutter, so it never spills to the left margin. The renderer
-is incremental, so streaming text and tool blocks always keep their order and
-never double-space.
+(errors in red). The renderer is incremental, so streaming text and tool
+blocks always keep their order and never double-space; wrapping at the real
+terminal width is the transcript widget's job, not the pipeline's.
 
 | key | action |
 |---|---|
@@ -220,16 +218,15 @@ never double-space.
 | `up` / `down` | prompt history (at the buffer edges) |
 | `backspace` / `delete` / `ctrl+w` / `alt+...` | edit (stock Textual `TextArea`) |
 | `ctrl+z` / `ctrl+y` | undo / redo |
-| `ctrl+c` | interrupt the agent / copy the selection / clear the prompt |
+| `ctrl+c` | interrupt the agent / clear the prompt |
 | `ctrl+d` | quit |
 | mouse wheel | scroll the conversation back / forward |
-| drag + `ctrl+c` | select transcript text and copy it to the clipboard |
 
-The transcript has no scrollbar: the tail is always visible, new output
-follows it, and scrolling up parks the view until you scroll back down. You
-can drag across transcript lines to select them; `ctrl+c` copies the selection
-to the clipboard (when nothing is selected, `ctrl+c` falls back to interrupt /
-clear). The prompt box starts at one row and grows with your text — wrapped
+The transcript follows the tail while new output arrives, and scrolling up
+parks the view so it is not yanked back. Textual re-arms the follow only from
+a scrollbar *drag*, so wheeling back down to the bottom needs one scroll to
+re-attach (see the note in `tests/test_tui.py`). The prompt box starts at one
+row and grows with your text — wrapped
 rows count too — up to five, then scrolls inside itself so a long paste can't
 eat the transcript.
 
