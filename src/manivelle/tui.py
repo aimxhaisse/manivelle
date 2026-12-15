@@ -48,14 +48,14 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
-from textual.widgets import ListItem, ListView, Static, TextArea
+from textual.widgets import DataTable, Static, TextArea
 from textual.timer import Timer
 from textual.worker import Worker
 
 from . import banner
 from .agent import Agent
 from .selectable_log import Log
-from .session import Session, SessionError, SessionInfo, latest_session, list_sessions, one_line
+from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .ansi import (
     ACCENT,
     ANSI_RE,
@@ -1005,6 +1005,8 @@ class ManivelleApp(App[None]):
         self._sent = len(screen.lines)
         self._seen = screen.serial
         if self.repl.live:
+            # The live line *is* the tail while something streams, so the view
+            # follows it: the thoughts and the half-written answer stay on screen.
             live.update(Text.from_ansi(f"{self.repl.live_tone}{self.repl.live}{RESET}"))
             live.styles.display = "block"
         else:
@@ -1120,18 +1122,17 @@ class ManivelleApp(App[None]):
 class SessionPicker(App[None]):
     """Choose which session to resume: `--resume` with no id lands here.
 
-    One row per stored session — id, when, model, size, and what it was about —
-    navigated with up/down, opened with enter. Cancel (esc) resumes the most
-    recent one, which is what `--continue` does.
+    A stock Textual `DataTable` — it owns the cursor, the highlight, the column
+    sizing, and the scrolling, so nothing here has to. One row per session, four
+    columns; enter opens the row under the cursor, esc takes the most recent
+    (what `--continue` does).
     """
 
     CSS = """
+    /* The whole screen: a header, the list, a hint — no floating box, nothing
+       to align, no margins for the terminal to show through. */
     #picker-title { height: 1; background: $boost; text-style: bold; padding: 0 1; }
-    #picker { height: 1fr; border: round $accent; }
-    /* Rows carry no padding of their own: the width they are built for already
-       accounts for the border and the cursor, so nothing gets pushed out. */
-    #picker ListItem { height: 1; }
-    #picker ListItem.-highlight { text-style: bold; }
+    #picker { height: 1fr; border-top: round $accent; border-bottom: round $accent; }
     #picker-hint { height: 1; color: $text-muted; padding: 0 1; }
     """
 
@@ -1143,56 +1144,52 @@ class SessionPicker(App[None]):
         self.chosen: SessionInfo | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static(f"resume a session · {len(self.infos)} stored", id="picker-title", markup=False)
-        yield ListView(*self._rows(), id="picker")
-        yield Static("enter resume · up/down choose · esc the latest · ctrl+c quit", id="picker-hint", markup=False)
-
-    def _rows(self) -> list[ListItem]:
-        """The rows at the current width (rebuilt on resize; see `_on_resize`)."""
-        cols = max(20, self.size.width - 3)  # the border's two columns and the cursor's cell
-        return [_session_row(info, cols) for info in self.infos]
+        yield Static(f"resume a session · {len(self.infos)} stored", id="picker-title")
+        # The table sizes its own columns to the content; the widest cell (the
+        # topic) decides the width, and a narrow terminal clips it (see
+        # `_on_resize`, which drops the topic column before the facts).
+        table = DataTable(id="picker", cursor_type="row", zebra_stripes=True)
+        table.add_column("session")
+        table.add_column("when")
+        table.add_column("model")
+        table.add_column("what was asked")
+        for info in self.infos:
+            table.add_row(info.id[:12], info.when(), info.model or "?", info.title, key=info.id)
+        yield table
+        yield Static("enter resume · up/down choose · esc the latest · ctrl+c quit", id="picker-hint")
 
     def on_mount(self) -> None:
-        self.query_one("#picker", ListView).focus()
+        self.query_one("#picker", DataTable).focus()
 
     def _on_resize(self, event: events.Resize) -> None:
-        """Refit the rows: the topic is the only part that depends on the width."""
-        picker = self.query_one("#picker", ListView)
-        index = picker.index
-        picker.clear()
-        for row in self._rows():
-            picker.mount(row)
-        picker.index = index  # keep the cursor where the reader left it
+        """A narrower terminal drops the topic column instead of squeezing the facts.
 
-    @on(ListView.Selected)
-    def _chosen(self, event: ListView.Selected) -> None:
-        index = self.query_one("#picker", ListView).index
-        self.chosen = self.infos[index] if index is not None and index < len(self.infos) else None
+        The table sizes its columns to their content, so on a small terminal the
+        *first* columns would be the ones clipped — and those identify the
+        session. Here the least important column goes first, and only when it
+        genuinely does not fit: a column's render width already carries the
+        cursor and the cell padding, so the widths can be compared as they are.
+        """
+        table = self.query_one("#picker", DataTable)
+        columns = table.ordered_columns  # the Column objects, in display order
+        widths = [column.get_render_width(table) for column in columns]
+        # The widget's own size can still be 0 on the first resize (before it is
+        # laid out), so the app's size is the floor; minus the table's border.
+        room = max(table.size.width, event.size.width) - 2
+        if not widths or sum(widths) <= room:
+            return  # everything fits: leave the table alone
+        if len(columns) > 1:
+            table.remove_column(columns[-1].key)
+            self._on_resize(event)  # ... and re-check what is left
+
+    @on(DataTable.RowSelected)
+    def _chosen(self, event: DataTable.RowSelected) -> None:
+        self.chosen = next((info for info in self.infos if info.id == event.row_key), None)
         self.exit()
 
     def action_cancel(self) -> None:
         self.chosen = None  # the caller falls back to the latest session
         self.exit()
-
-
-def session_row(info: SessionInfo, cols: int) -> str:
-    """One session as a single line: id, when, model, size, and its topic.
-
-    Built in pieces so the topic is the only thing that gives way when the
-    terminal is narrow: the facts on the left identify the session, the words
-    on the right just describe it.
-    """
-    size = f"{info.entries} entries · {info.turns} turns · {_fmt_tokens(info.prompt_tokens)} in"
-    head = f"{ACCENT}{info.id[:12]}{RESET} {DIM}{info.when()}{RESET} {info.model or '?'}"
-    facts = f"{info.id[:12]} {info.when()} {info.model or '?'} {size}"  # what the reader must see
-    room = cols - _width(facts) - 3  # the two-space indent and the " · " before the topic
-    tail = f" {DIM}·{RESET} {one_line(info.title, room)}" if room > 8 else ""
-    return f"  {head} {DIM}{size}{RESET}{tail}"
-
-
-def _session_row(info: SessionInfo, cols: int) -> ListItem:
-    """A picker row: one session, on one line, at the current width."""
-    return ListItem(Static(session_row(info, cols), markup=False))
 
 
 async def pick_session(infos: list[SessionInfo]) -> SessionInfo | None:
