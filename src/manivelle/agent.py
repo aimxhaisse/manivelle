@@ -17,12 +17,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .provider import Provider
+from .provider import Provider, ProviderError
 from .session import Session
 from .tools import DEFAULT_TOOLS, Tool, ToolContext
 from .types import (
     Compacted,
+    Error,
     Event,
+    ReasoningDelta,
     TextDelta,
     ToolBlocked,
     ToolCall,
@@ -136,6 +138,11 @@ class Agent:
     def register_tool(self, tool: Tool[Any]) -> None:
         self.tools[tool.name] = tool
 
+    def new_session(self) -> None:
+        """Start a fresh session: new JSONL log, reset stats."""
+        self.session = Session.create(self.cwd / ".manivelle" / "sessions")
+        self.stats.reset()  # fresh conversation: fresh counters and rates
+
     def on(self, event: str, handler: Callable[..., Any]) -> None:
         """Subscribe to a hook: "tool_call" or "tool_result" (see module docs)."""
         if event not in ("tool_call", "tool_result"):
@@ -162,23 +169,32 @@ class Agent:
                 yield Compacted(summary)
             messages = [{"role": "system", "content": self.system}, *self.session.messages()]
             content = ""
+            reasoning = ""
             calls: dict[int, ToolCall] = {}
             self.stats.turns += 1
             usage_seen = False
             self._begin_request()
-            async for delta in self.provider.stream(messages, self._tool_specs()):
-                if delta.text:
-                    content += delta.text
-                    yield TextDelta(delta.text)
-                if delta.usage is not None:
-                    usage_seen = True
-                    self._record_usage(delta.usage)
-                if delta.tool_call is not None:
-                    self._apply_fragment(calls, delta.tool_call)
+            try:
+                async for delta in self.provider.stream(messages, self._tool_specs()):
+                    if delta.text:
+                        content += delta.text
+                        yield TextDelta(delta.text)
+                    if delta.reasoning:
+                        reasoning += delta.reasoning
+                        yield ReasoningDelta(delta.reasoning)
+                    if delta.usage is not None:
+                        usage_seen = True
+                        self._record_usage(delta.usage)
+                    if delta.tool_call is not None:
+                        self._apply_fragment(calls, delta.tool_call)
+            except (ProviderError, OSError) as exc:
+                self._measure_request()
+                yield Error(str(exc))
+                return
             self._measure_request()
             if not usage_seen:  # provider gave no usage: estimate context size
                 self.stats.context_tokens = len(json.dumps(messages)) // 4
-            self.session.append(self._assistant_entry(content, calls))
+            self.session.append(self._assistant_entry(content, calls, reasoning))
             if not calls:
                 yield TurnDone()
                 return
@@ -245,11 +261,12 @@ class Agent:
             call.arguments += fragment.arguments
 
     @staticmethod
-    def _assistant_entry(content: str, calls: dict[int, ToolCall]) -> dict[str, Any]:
+    def _assistant_entry(content: str, calls: dict[int, ToolCall], reasoning: str = "") -> dict[str, Any]:
         return {
             "role": "assistant",
             "content": content or None,
             "tool_calls": [c.to_dict() for c in calls.values()] or None,
+            "reasoning": reasoning or None,  # logged for the transcript, never sent back
         }
 
     # -- compaction -----------------------------------------------------------
