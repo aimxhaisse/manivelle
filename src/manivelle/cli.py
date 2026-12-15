@@ -6,27 +6,30 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import shutil
 import sys
 import tomllib
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import banner
 from .agent import DEFAULT_SYSTEM, Agent
-from .ansi import DIM, GREEN, PROMPT, RED, RESET, BOLD
+from .ansi import DIM, PROMPT, RED, RESET, BOLD, THOUGHT
+from .markdown import Markdown
 from .plugins import discover, load_plugin
 from .provider import OpenAIProvider, ProviderError
 from .session import Session
 from .tui import (
     HELP,
     Spinner,
+    format_tool_call,
+    format_tool_result,
     fullscreen_repl,
-    is_error_result,
-    result_preview,
     run_command,
     stats_line,
 )
-from .types import Compacted, Error, TextDelta, ToolFinished, ToolStarted
+from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolFinished, ToolStarted
 
 DEFAULT_CONFIG_PATH = Path("~/.config/manivelle/config.toml")
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0", None)
@@ -45,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", type=Path, metavar="JSONL", help="open (or create) a session file")
     parser.add_argument("--continue", action="store_true", dest="continue_", help="continue the most recent session")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="override the system prompt")
+    parser.add_argument(
+        "--banner",
+        metavar="FLAVOR",
+        help=f"MOTD art flavor: {', '.join(banner.BANNERS)} (default: {banner.BANNER_DEFAULT})",
+    )
     return parser
 
 
@@ -78,6 +86,16 @@ def resolve_provider(args: argparse.Namespace, cfg: dict[str, Any]) -> OpenAIPro
     return OpenAIProvider(model=model, api_key=api_key, base_url=base_url)
 
 
+def resolve_banner(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
+    """Precedence: CLI flag > env var > config file > default.
+
+    An unknown name is not an error: it falls back to the static wordmark, so
+    a typo in a config file never blocks a session.
+    """
+    name = _first(args.banner, os.environ.get("MANIVELLE_BANNER"), cfg.get("banner"), banner.BANNER_DEFAULT)
+    return name if name in banner.BANNERS else "plain"
+
+
 def resolve_session(args: argparse.Namespace) -> Session:
     if args.session:
         return Session.open(args.session)
@@ -90,8 +108,8 @@ def resolve_session(args: argparse.Namespace) -> Session:
     return Session.create(directory)
 
 
-def make_agent(args: argparse.Namespace) -> Agent:
-    cfg = load_config(args.config)
+def make_agent(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> Agent:
+    cfg = load_config(args.config) if cfg is None else cfg
     agent = Agent(
         resolve_provider(args, cfg),
         session=resolve_session(args),
@@ -110,6 +128,7 @@ def make_agent(args: argparse.Namespace) -> Agent:
 
 
 async def run_prompt(agent: Agent, prompt: str) -> None:
+    """One-shot mode: raw markdown to stdout (pipe-friendly), notices to stderr."""
     spinner = Spinner()
     await spinner.start()
     try:
@@ -118,7 +137,7 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
             if isinstance(event, TextDelta):
                 sys.stdout.write(event.text)
             elif isinstance(event, ToolStarted):
-                print(f"⚙ {event.call.name}", file=sys.stderr)
+                print("\n".join(format_tool_call(event.call)), file=sys.stderr)
     finally:
         await spinner.stop()
     print()
@@ -128,16 +147,21 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
 # ---------------------------------------------------------- line-mode REPL
 
 
-def render_event(event: object) -> None:
+def print_event(event: object, markdown: Markdown) -> None:
+    """Print one agent event to the terminal with the shared styling."""
+    cols = shutil.get_terminal_size().columns
     if isinstance(event, TextDelta):
-        sys.stdout.write(event.text)
-        sys.stdout.flush()
+        for line in markdown.feed(event.text):
+            print(line)
+    elif isinstance(event, ReasoningDelta):
+        # Thoughts stream to stderr in the thought tone (stdout stays clean).
+        print(f"{THOUGHT}{event.text}{RESET}", file=sys.stderr, end="")
     elif isinstance(event, ToolStarted):
-        arguments = ", ".join(f"{k}={v!r}" for k, v in event.call.parsed.items())
-        print(f"\n{DIM}⚙ {event.call.name}({arguments[:120]}){RESET}")
+        print("\n".join(format_tool_call(event.call)))
     elif isinstance(event, ToolFinished):
-        tone = RED if is_error_result(event.result) else GREEN
-        print(f"{tone}✓ {event.call.name}: {result_preview(event.result)}{RESET}")
+        for line in format_tool_result(event.result, cols):
+            print(line)
+        print()  # breathing room before the model's next words
     elif isinstance(event, Compacted):
         print(f"{DIM}… context compacted ({len(event.summary)}-char summary){RESET}")
     elif isinstance(event, Error):
@@ -148,6 +172,8 @@ async def line_repl(agent: Agent) -> None:
     print(f"{BOLD}manivelle{RESET} {DIM}model={agent.provider.model} base={agent.provider.base_url} cwd={agent.cwd}{RESET}")
     print(f"{DIM}session: {agent.session.path}{RESET}")
     print(f"{DIM}{HELP}{RESET}")
+    import readline  # noqa: F401  # native arrow-key prompt history in input()
+
     while True:
         try:
             text = input(f"\n{BOLD}{PROMPT}❯{RESET} ").strip()
@@ -163,36 +189,40 @@ async def line_repl(agent: Agent) -> None:
         print()  # blank line after the instruction
         spinner = Spinner()
         await spinner.start()
+        markdown = Markdown()
         try:
             async for event in agent.chat(text):
                 await spinner.stop()
-                render_event(event)
+                print_event(event, markdown)
         except (ProviderError, OSError) as exc:
             print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
         except KeyboardInterrupt:
             print(f"\n{DIM}(interrupted){RESET}")
         finally:
             await spinner.stop()
+            for line in markdown.flush():
+                print(line)
         print()
         print(f"{DIM}{stats_line(agent, cache=True)}{RESET}")
 
 
-async def repl(agent: Agent) -> None:
+async def repl(agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
     """Full-screen TUI on a terminal, plain line mode when piped."""
     if sys.stdout.isatty():
-        await fullscreen_repl(agent)
+        await fullscreen_repl(agent, banner_flavor)
     else:
         await line_repl(agent)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    agent = make_agent(args)
+    cfg = load_config(args.config)
+    agent = make_agent(args, cfg)
     try:
         if args.prompt:
             asyncio.run(run_prompt(agent, args.prompt))
         else:
-            asyncio.run(repl(agent))
+            asyncio.run(repl(agent, resolve_banner(args, cfg)))
     except KeyboardInterrupt:
         pass
 

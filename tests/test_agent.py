@@ -154,7 +154,7 @@ def test_auto_compact(tmp_path: Path) -> None:
     agent.stats.context_tokens = 9_000  # pretend the context grew past the threshold (5_000)
     events = collect(agent, "again")
     assert any(isinstance(e, Compacted) for e in events)
-    assert any(e.message.get("role") == "summary" for e in agent.session.chain())
+    assert any(e.message.get("role") == "summary" for e in agent.session.entries)
     # The next model request starts from the summary, not the raw history.
     last_request = provider.requests[-1]
     assert "Summary: user demoed echo." in last_request[1]["content"]
@@ -249,3 +249,95 @@ def test_every_request_counts_its_full_prompt(tmp_path: Path) -> None:
     collect(agent, "y")
     assert agent.stats.prompt_tokens == 35
     assert agent.stats.context_tokens == 25  # most recent request only
+
+
+def test_provider_error_becomes_error_event(tmp_path: Path) -> None:
+    # The agent must not let provider failures escape the loop: they surface
+    # as an Error event and end the turn cleanly.
+    from manivelle import Error
+    from manivelle.provider import ProviderError
+
+    async def failing_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+        raise ProviderError("HTTP 500: boom")
+        yield Delta()  # pragma: no cover
+
+    provider = FakeProvider([])
+    provider.stream = failing_stream  # type: ignore[method-assign]
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "x")
+    assert isinstance(events[-1], Error)
+    assert "HTTP 500" in events[-1].message
+
+
+def test_session_ignores_legacy_parent_fields(tmp_path: Path) -> None:
+    # Older session files carry id/parent per entry; the log is linear now,
+    # but they must still load (parent is simply ignored).
+    provider = FakeProvider([[Delta(text="hi")]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "hello")
+    lines = agent.session.path.read_text().splitlines()
+    path = agent.session.path
+    path.write_text("\n".join(line.replace('"id": "', '"parent": "p", "id": "') for line in lines) + "\n")
+    reloaded = Session.open(path)
+    assert [m["content"] for m in reloaded.messages()] == ["hello", "hi"]
+
+
+def test_new_session_starts_a_fresh_log(tmp_path: Path) -> None:
+    from manivelle.tui import run_command
+
+    provider = FakeProvider([[Delta(text="hi")], [Delta(text="hi")]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "hello")
+    old_path = agent.session.path
+    run_command(agent, lambda line: None, "/new")
+    assert agent.session.path != old_path
+    assert agent.session.entries == []
+    assert agent.stats.turns == 0
+    collect(agent, "again")
+    assert [m["content"] for m in agent.session.messages()] == ["again", "hi"]
+
+
+def test_async_plugin_setup_is_awaited(tmp_path: Path) -> None:
+    import asyncio
+
+    from manivelle import setup_plugin
+
+    plugin = tmp_path / "async_plugin.py"
+    plugin.write_text(
+        "from manivelle import Agent, Tool, ToolContext\n"
+        "from pydantic import BaseModel\n"
+        "class A(BaseModel):\n"
+        "    pass\n"
+        "class Late(Tool[A]):\n"
+        "    args_model = A\n"
+        "    description = 'late'\n"
+        "    async def run(self, args: A, ctx: ToolContext) -> str:\n"
+        "        return 'ok'\n"
+        "async def setup(agent: Agent) -> None:\n"
+        "    agent.register_tool(Late())\n"
+    )
+    provider = FakeProvider([[_tc(0, "c1", "late", "{}")], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+
+    async def go() -> None:
+        await setup_plugin(agent, plugin)
+
+    asyncio.run(go())
+    assert "late" in agent.tools
+    events = collect(agent, "go")
+    finished = next(e for e in events if isinstance(e, ToolFinished))
+    assert finished.result == "ok"
+
+
+def test_sync_loader_rejects_async_setup(tmp_path: Path) -> None:
+    from manivelle import Agent, load_plugin
+
+    plugin = tmp_path / "async_plugin.py"
+    plugin.write_text("async def setup(agent): ...\n")
+    agent = Agent(FakeProvider([]), cwd=tmp_path, tools=[])
+    try:
+        load_plugin(agent, plugin)
+    except ImportError as exc:
+        assert "setup_plugin" in str(exc)  # points at the async way
+    else:
+        raise AssertionError("expected ImportError for async setup via sync loader")

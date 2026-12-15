@@ -68,9 +68,10 @@ class Usage:
 
 @dataclass(slots=True)
 class Delta:
-    """One streamed chunk from a provider: text, a tool-call fragment, or usage."""
+    """One streamed chunk from a provider: text, reasoning, a tool-call fragment, or usage."""
 
     text: str = ""
+    reasoning: str = ""
     tool_call: ToolCallDelta | None = None
     usage: Usage | None = None
 
@@ -81,6 +82,17 @@ class Delta:
 @dataclass(slots=True)
 class TextDelta:
     """Assistant text as it streams in."""
+
+    text: str
+
+
+@dataclass(slots=True)
+class ReasoningDelta:
+    """The model's reasoning ("thinking") text, shown as a thoughts block.
+
+    Display-only: it is streamed for the UI but never sent back to the model
+    (reasoning is not part of the assistant message history).
+    """
 
     text: str
 
@@ -119,7 +131,7 @@ class Error:
     message: str
 
 
-Event = TextDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
+Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
 
 
 # -------------------------------------------------------------------- hooks

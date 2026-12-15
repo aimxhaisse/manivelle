@@ -1,52 +1,69 @@
-"""Full-screen TUI: status bar, scrolling body, bottom editor box.
+"""Full-screen TUI, built on Textual.
 
-Hand-rolled ANSI (alternate screen, absolute cursor placement), no deps.
-Layout: row 1 status bar; rows 2..body body (top-aligned, padded); last rows
-the editor box, always pinned to the bottom.
+The hand-rolled ANSI renderer (alt screen, raw key parsing, cursor
+placement, editor box) is gone — Textual provides all of that. What stays
+here is what Textual can't know about:
+
+  - `Repl`: the agent-event pipeline (markdown streaming, thoughts/recap
+    blocks), pure state, no widgets — unit-testable on its own;
+  - `ManivelleApp`: a thin shell that drains the pipeline into widgets
+    (status bar, transcript log, live line, prompt box) and runs turns;
+  - the /commands and the formatting helpers shared with line mode.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
-import shutil
+import re
 import subprocess
 import sys
-import termios
-import tty
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from itertools import count
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.css.query import NoMatches
+from textual.widgets import Static, TextArea
+from textual.timer import Timer
+from textual.worker import Worker
+
+from . import banner
 from .agent import Agent
+from .selectable_log import Log
 from .ansi import (
     ACCENT,
-    BAR_BG,
+    ANSI_RE,
     BOLD,
     BRAND,
     DIM,
     ERR,
+    GREY,
     OK,
     PROMPT,
-    RED,
     RESET,
+    RECAP,
+    THOUGHT,
     WARN,
-    LineFormatter,
     _width,
     truncate_to_width,
-    wrap_line,
 )
-from .editor import Editor, Key, KeyParser
-from .provider import ProviderError
-from .session import Session
-from .types import Compacted, Error, TextDelta, ToolFinished, ToolStarted, TurnDone
+from .markdown import Markdown
+from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
 
-TICK_SECONDS = 0.06
-SPINNER_FRAME_SECONDS = 0.15
 MAX_BODY_LINES = 1000
-BOX_CHROME = 3  # │ + space + … + │ columns consumed by the editor box frame
+SPINNER_FRAME_SECONDS = 0.15
+MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
+# Truncation cap for block previews (tool output, thoughts): the pipeline is
+# widget-free and doesn't know the terminal width, so it caps absurdly long
+# lines here; Textual wraps everything else at the real width.
+PREVIEW_COLS = 200
 
 HELP = """/help    show this help
 /tools   list registered tools
@@ -55,9 +72,15 @@ HELP = """/help    show this help
 /new     start a fresh session
 /exit    quit (also Ctrl-D)"""
 
+HINT = "enter send · ctrl+j newline · up/down history · ctrl+c interrupt/copy/clear · ctrl+d quit"
+
 
 class Spinner:
-    """A tiny braille spinner on stderr; stops itself on the first agent event."""
+    """A tiny braille spinner on stderr; stops itself on the first agent event.
+
+    Used by print mode and the line REPL; the full-screen TUI animates its
+    own spinner in the status bar instead.
+    """
 
     FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -90,57 +113,6 @@ class Spinner:
                 await self._task
         sys.stderr.write("\r\x1b[K")
         sys.stderr.flush()
-
-
-class Screen:
-    """Scrolling body buffer with a streaming-line tail."""
-
-    def __init__(self, formatter: Callable[..., str] | None = None) -> None:
-        self.lines: list[str] = []
-        self.current = ""  # line currently being streamed
-        self.formatter = formatter
-
-    def add(self, line: str) -> None:
-        # Anything committed while a half-streamed line is pending would land
-        # AFTER it in render() (which draws current last), splitting the
-        # transcript: commands at the top, talk at the bottom. Commit first.
-        flush_current(self)
-        self.lines.append(line)
-        del self.lines[:-MAX_BODY_LINES]  # bound memory
-
-    def append_text(self, text: str) -> None:
-        parts = (self.current + text).split("\n")
-        self.current = parts.pop()
-        for part in parts:
-            self.add(self.formatter(part, final=True) if self.formatter else part)
-
-
-def flush_current(screen: Screen) -> None:
-    """Commit the half-streamed line to the body.
-
-    A reply not ending in newline would otherwise stay in screen.current and
-    render() draws it after ALL committed lines — making it float below later
-    content (commands, next turns) and wreck the spacing. Screen.add() calls
-    this so ordering is preserved by construction.
-    """
-    if screen.current:
-        screen.lines.append(screen.current)
-        screen.current = ""
-
-
-def separate_from_output(screen: Screen, pending: bool) -> bool:
-    """Emit one blank line after tool output, once per reply.
-
-    Tool results end flush against the model's next prose, so a reply that
-    follows command output reads as a continuation of it. The flag is returned
-    so the caller clears it: subsequent deltas in the same reply must not add
-    more separators.
-    """
-    if not pending:
-        return False
-    flush_current(screen)  # commit any half-streamed line before the gap
-    screen.add("")
-    return True
 
 
 def repair_interrupted(agent: Agent) -> None:
@@ -202,21 +174,6 @@ def stats_line(agent: Agent, *, cache: bool = True) -> str:
     return " · ".join(status_pieces(agent, cache=cache))
 
 
-def build_bar(left: str, pieces: list[str], spinner: str, cols: int) -> str:
-    """Status bar: left title + right stats, trimmed to fit cols.
-
-    The spinner counts toward the width budget; pieces are dropped from the
-    tail until everything fits, and the result is truncated as a last resort
-    so the bar can never wrap (a wrapped bar would shift the whole frame).
-    """
-    while pieces and _width(left) + _width(spinner) + _width(" · ".join(pieces)) + 1 > cols:
-        pieces.pop()
-    right = (spinner + " ") if spinner else ""
-    right += " · ".join(pieces)
-    bar = f"{BAR_BG}{left}{' ' * max(0, cols - _width(left) - _width(right))}{right}{RESET}"
-    return truncate_to_width(bar, cols)
-
-
 def git_branch(cwd: Path) -> str:
     try:
         result = subprocess.run(
@@ -249,14 +206,139 @@ def status_pieces(agent: Agent, *, cache: bool = True) -> list[str]:
 
 # ------------------------------------------------------------ event styling
 
-
-def result_preview(result: str) -> str:
-    lines = result.strip().splitlines()
-    return lines[0][:120] if lines else ""
+RESULT_PREVIEW_LINES = 6  # tool-output lines shown before the "… more" marker
 
 
 def is_error_result(result: str) -> bool:
     return result.startswith(("Error", "Blocked", "Exit code"))
+
+
+def _arg_summary(args: dict[str, Any]) -> str:
+    """One-line, quote-free summary of a tool call's arguments."""
+    if command := str(args.get("command", "")).strip():  # bash: the command is the summary
+        text = command.splitlines()[0]
+    else:
+        text = ", ".join(
+            f"{key}={value.splitlines()[0] + '…' if isinstance(value, str) and '\n' in value else value}"
+            for key, value in args.items()
+        )
+    if _width(text) > 100:
+        text = truncate_to_width(text, 99) + "…"
+    return text
+
+
+def format_tool_call(call: ToolCall) -> list[str]:
+    """The ⚙ header line for a tool invocation."""
+    head = f"  {DIM}⚙{RESET} {ACCENT}{BOLD}{call.name}{RESET}"
+    if summary := _arg_summary(call.parsed):
+        head += f" {DIM}·{RESET} {DIM}{summary}{RESET}"
+    return [head]
+
+
+def format_tool_result(result: str, cols: int) -> list[str]:
+    """Tool output as dim gutter lines: a bounded preview, errors in red."""
+    tone = ERR if is_error_result(result) else DIM
+    lines = result.splitlines() or ["(no output)"]
+    shown = lines[:RESULT_PREVIEW_LINES]
+    out = [f"  {tone}│{RESET} {tone}{truncate_to_width(line, max(20, cols - 6))}{RESET}" for line in shown]
+    if len(lines) > len(shown):
+        out.append(f"  {DIM}│ … {len(lines) - len(shown)} more lines{RESET}")
+    return out
+
+
+def format_block_header(icon: str, label: str, tone: str) -> str:
+    """The header line of a side-channel block (thoughts, recap)."""
+    return f"  {tone}{icon}{RESET} {tone}{BOLD}{label}{RESET}"
+
+
+def format_thoughts(text: str, cols: int) -> list[str]:
+    """Reasoning as a thoughts block: gutter lines in the thought tone.
+
+    Like tool output, the block stays colored end to end — the tone never
+    falls back to white when the thoughts finish.
+    """
+    tone = THOUGHT
+    lines = text.splitlines() or ["(no thoughts)"]
+    return [
+        format_block_header("💭", "thoughts", tone),
+        *(f"  {tone}│{RESET} {tone}{truncate_to_width(line, max(20, cols - 6))}{RESET}" for line in lines),
+    ]
+
+
+def _strip_style(line: str) -> str:
+    """A line without ANSI styling (for pattern matching block headers)."""
+    return ANSI_RE.sub("", line).rstrip()
+
+
+_RECAP_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:\*\*)?\s*(?:summary|recap|wrap[- ]?up|tl;?dr)\s*(?:\*\*)?\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+class Screen:
+    """The transcript: a bounded buffer of finished, styled lines.
+
+    Only complete lines live here — half-streamed text stays inside the
+    Markdown renderer, so ordering is preserved by construction and every
+    rendered line is fully styled. `serial` counts every line ever added
+    (even after the head is trimmed), which lets the TUI detect that a
+    rebuild is needed instead of mirroring blindly.
+    """
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.serial = 0
+
+    def add(self, line: str) -> None:
+        self.lines.append(line)
+        self.serial += 1
+        del self.lines[:-MAX_BODY_LINES]  # bound memory
+
+    def extend(self, lines: list[str]) -> None:
+        for line in lines:
+            self.add(line)
+
+    def blank_before(self) -> None:
+        """Exactly one blank line between blocks (never two, never at top)."""
+        if self.lines and self.lines[-1] != "":
+            self.add("")
+
+
+def render_event(screen: Screen, markdown: Markdown, event: object, cols: int) -> None:
+    """Turn one agent event into transcript lines.
+
+    Spacing rules, minimal by design:
+      - prose streams through the markdown renderer; only complete lines land;
+      - any block (tool, compaction, error) first flushes the renderer, so
+        prose never floats below later content;
+      - one blank line separates a block from surrounding prose, never two;
+      - a turn ends with exactly one blank line.
+    """
+    if isinstance(event, TextDelta):
+        screen.extend(markdown.feed(event.text))
+        return
+    if isinstance(event, ReasoningDelta):
+        # Thoughts are streamed live by the Repl (see live/tone handling);
+        # here they land committed, still in the thought tone.
+        return
+    screen.extend(markdown.flush())  # prose never floats after a block
+    if isinstance(event, ToolStarted):
+        screen.blank_before()
+        screen.extend(format_tool_call(event.call))
+    elif isinstance(event, ToolFinished):
+        screen.extend(format_tool_result(event.result, cols))
+        screen.add("")  # breathing room before the model's next words
+    elif isinstance(event, Compacted):
+        screen.blank_before()
+        screen.add(f"  {WARN}…{RESET} {DIM}context compacted ({len(event.summary)}-char summary){RESET}")
+    elif isinstance(event, TurnDone):
+        while screen.lines and screen.lines[-1] == "":
+            screen.lines.pop()
+        screen.add("")
+    elif isinstance(event, Error):
+        screen.blank_before()
+        screen.add(f"  {ERR}✗ {event.message}{RESET}")
 
 
 def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
@@ -279,307 +361,558 @@ def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
         for line in stats_line(agent, cache=True).split(" · "):
             add(f"  {DIM}·{RESET} {line}")
     elif command == "/new":
-        agent.session = Session.create(agent.cwd / ".manivelle" / "sessions")
-        agent.stats.reset()  # fresh conversation: fresh counters and rates
+        agent.new_session()
         add(f"{DIM}new session: {agent.session.path}{RESET}")
     else:
         add(f"unknown command {command}; try /help")
     return True
 
 
-# ------------------------------------------------------- full-screen REPL
+class PromptHistory:
+    """Submitted prompts, most recent last.
 
-# Zero-argument editor actions, dispatched by key name.
-_EDITOR_ACTIONS: dict[str, str] = {
-    "backspace": "backspace",
-    "delete": "delete",
-    "delete_word": "delete_word",
-    "word_left": "word_left",
-    "word_right": "word_right",
-    "home": "home",
-    "end": "end",
-    "kill_line": "kill_line",
-    "yank": "yank",
-}
-_ARROW_MOVES: dict[str, tuple[int, int]] = {"up": (-1, 0), "down": (1, 0), "left": (0, -1), "right": (0, 1)}
-# ctrl+left/right jump by word; ctrl+up/down move a whole line (emacs-style).
-_CTRL_ARROW_ACTIONS: dict[str, str] = {
-    "ctrl_left": "word_left_hard",
-    "ctrl_right": "word_right_hard",
-    "ctrl_up": "move_up_line",
-    "ctrl_down": "move_down_line",
-}
+    `index` counts from the end: -1 is the live draft (nothing recalled).
+    `draft` remembers what was typed when navigation began, so walking back
+    down restores it.
+    """
 
+    def __init__(self) -> None:
+        self.entries: list[str] = []
+        self.index = -1
+        self.draft = ""
 
-async def fullscreen_repl(agent: Agent) -> None:
-    screen = Screen(formatter=LineFormatter())
-    editor = Editor()
-    parser = KeyParser()
-    status = ""  # non-empty -> show spinner frame in the bar
-    branch = git_branch(agent.cwd)
-    phase = "input"  # "input" | "chat"
-    after_tool_output = False  # True once a tool result landed; gap the next reply
-    turn_task: asyncio.Task[None] | None = None
-    editor_cursor_col = 5  # updated by editor_block for the cursor row
-    scroll_offset = 0  # body rows scrolled up from the bottom (0 = follow tail)
-    submissions: asyncio.Queue[str | None] = asyncio.Queue()
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+    def add(self, text: str) -> None:
+        """Record a prompt (ignores empties and immediate repeats)."""
+        if text and (not self.entries or self.entries[-1] != text):
+            self.entries.append(text)
+            self.index = -1  # a new entry becomes the current position
 
-    def title_left() -> str:
-        left = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM} · {agent.provider.model}{RESET}"
-        if branch:
-            left += f"{DIM} · {RESET}{ACCENT}{branch}{RESET}"
-        return left
+    def prev(self, draft: str = "") -> str | None:
+        """Step one back in history; returns the entry (None = nothing to recall).
 
-    def spinner_frame() -> str:
-        if not status:
-            return ""
-        frame = Spinner.FRAMES[int(asyncio.get_running_loop().time() / SPINNER_FRAME_SECONDS) % len(Spinner.FRAMES)]
-        return f"{ACCENT}{frame}{RESET}"
-
-    def editor_block(box_rows: int) -> list[str]:
-        nonlocal editor_cursor_col
-        cols = shutil.get_terminal_size().columns
-        block = [f"{DIM}╭{'─' * (cols - 2)}╮{RESET}"]
-        # Overflow rows are display-only (a collapsed marker); the cursor only
-        # ever lives on a real editor row, i.e. visible_rows index - len(lines).
-        shown_rows = editor.visible_rows
-        has_marker = editor.has_overflow
-        for i, line in enumerate(shown_rows):
-            if i == 0 and has_marker:
-                # Overflow marker row: dimmed, truncated, never holds the cursor.
-                shown = truncate_to_width(line, max(0, cols - BOX_CHROME - 2))
-                pad = max(0, cols - BOX_CHROME - 2 - _width(shown))
-                block.append(f"{DIM}│{RESET} {DIM}{shown}{' ' * pad}{DIM}│{RESET}")
-                continue
-            # Index within the real buffer lines (marker row shifts it by one).
-            j = i - 1 if has_marker else i
-            prefix = f"{BOLD}{PROMPT}❯{RESET} " if j == 0 else f"{DIM}  {RESET}"
-            wp = _width(prefix)
-            budget = max(0, cols - BOX_CHROME - wp)
-            # Long lines scroll horizontally around the cursor instead of
-            # truncating at the start (which would freeze the visible edit).
-            start = 0
-            if j == editor.row and len(line) > budget:
-                start = max(0, min(editor.col, len(line)) - budget + 1)
-            shown = line[start : start + budget]
-            pad = max(0, cols - BOX_CHROME - wp - _width(shown))
-            block.append(f"{DIM}│{RESET} {prefix}{shown}{' ' * pad}{DIM}│{RESET}")
-            if j == editor.row:
-                editor_cursor_col = min(3 + wp + max(0, editor.col - start), cols - 1)
-        block.append(f"{DIM}╰{'─' * (cols - 2)}╯{RESET}")
-        hint = (
-            "enter send · ctrl+j newline · ctrl+k/y cut-paste · ctrl+c clear/interrupt · ctrl+d quit"
-            if phase == "input"
-            else "working… ctrl+c interrupts · you can keep typing"
-        )
-        block.append(f"{DIM}{truncate_to_width(hint, cols)}{RESET}")  # must not wrap
-        return block[-(box_rows - 4) :] if box_rows > 5 else block
-
-    def render() -> None:
-        nonlocal scroll_offset
-        cols, rows = shutil.get_terminal_size()  # terminal_size is (columns, lines)
-        block = editor_block(rows)
-        body_h = max(0, rows - 1 - len(block))
-        body = [*screen.lines, screen.current] if screen.current else list(screen.lines)
-        visible: list[str] = []
-        for line in body:
-            visible.extend(wrap_line(line, cols))
-        # New content always extends the buffer; clamp the offset so a stale
-        # scroll never shows rows that no longer exist (or hides new ones).
-        max_offset = max(0, len(visible) - body_h)
-        scroll_offset = min(scroll_offset, max_offset)
-        end = len(visible) - scroll_offset
-        window = visible[max(0, end - body_h) : end]
-        visible = [*window, *[""] * (body_h - len(window))]  # pad so the box stays pinned
-        # A one-line scroll indicator when the body is scrolled up.
-        if scroll_offset > 0:
-            visible[0] = f"{DIM}↑ {scroll_offset} line(s) above — wheel up to see more{RESET}"
-
-        def out(line: str) -> str:
-            # \033[K erases from the cursor: on a full-width line the cursor
-            # sits in pending-wrap on the last column, so EL would eat it.
-            return line if _width(line) >= cols else line + "\033[K"
-
-        # Row 1: status bar. Then body. Then editor box (pinned to bottom).
-        # \r\n separators: raw mode disables ONLCR, so a bare \n keeps column.
-        bar = build_bar(title_left(), status_pieces(agent, cache=agent.show_cache_share), spinner_frame(), cols)
-        frame = [f"\033[H{out(bar)}"]
-        frame.extend(out(line) for line in visible)
-        frame.extend(out(line) for line in block)
-        # Tail sequences must NOT be newline-separated: an LF on the bottom row
-        # scrolls the screen, desyncing the absolute cursor placement that follows.
-        tail = "\033[J"
-        if phase == "input":
-            box_top = rows - len(block) + 1
-            tail += f"\033[{box_top + 1 + editor.row};{editor_cursor_col}H\033[?25h"
-        else:
-            tail += "\033[?25l"
-        sys.stdout.write("\r\n".join(frame) + tail)
-        sys.stdout.flush()
-
-    def handle_event(event: object) -> None:
-        nonlocal status, after_tool_output
-        status = ""
-        if isinstance(event, TextDelta):
-            if separate_from_output(screen, after_tool_output):
-                after_tool_output = False
-            screen.append_text(event.text)
-        elif isinstance(event, ToolStarted):
-            arguments = ", ".join(f"{k}={v!r}" for k, v in event.call.parsed.items())
-            screen.add(f"  {DIM}⚙{RESET} {ACCENT}{event.call.name}{RESET} {DIM}{arguments[:120]}{RESET}")
-        elif isinstance(event, ToolFinished):
-            tone = ERR if is_error_result(event.result) else OK
-            screen.add(f"  {tone}✓{RESET} {DIM}{result_preview(event.result)}{RESET}")
-            after_tool_output = True  # the reply after this result needs a gap
-        elif isinstance(event, Compacted):
-            screen.add(f"  {WARN}…{RESET} {DIM}context compacted ({len(event.summary)}-char summary){RESET}")
-        elif isinstance(event, TurnDone):
-            after_tool_output = False  # a turn never ends with a pending gap
-            flush_current(screen)
-            # Normalize turn endings: drop the model's trailing blank lines,
-            # then add exactly one separator.
-            while screen.lines and screen.lines[-1] == "":
-                screen.lines.pop()
-            screen.add("")
-        elif isinstance(event, Error):
-            screen.add(f"  {ERR}✗ {event.message}{RESET}")
-
-    async def run_turn(text: str) -> None:
-        nonlocal status, after_tool_output
-        status = "thinking"
-        try:
-            async for event in agent.chat(text):
-                handle_event(event)
-        except asyncio.CancelledError:
-            after_tool_output = False  # no pending gap survives an interrupt
-            repair_interrupted(agent)
-            flush_current(screen)
-            screen.add(f"{DIM}(interrupted){RESET}")
-        except (ProviderError, OSError) as exc:
-            screen.add(f"{RED}error: {exc}{RESET}")
-        finally:
-            status = ""
-            flush_current(screen)  # never leave a half-streamed line floating
-
-    def _insert_paste(text: str) -> None:
-        """Insert a paste verbatim; the full text is kept even past MAX_LINES.
-
-        Trailing newlines are dropped so a paste at end-of-line does not push
-        the cursor onto a fresh line. Overflowing lines are stashed in the
-        editor's overflow and shown as a collapsed marker (see visible_rows);
-        the buffer itself is never truncated.
+        `draft` is the current buffer, remembered when navigation starts so
+        `next` can restore it at the end.
         """
-        editor.insert(text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n"))
+        if self.index == -1:
+            if not self.entries:
+                return None
+            self.draft = draft
+            self.index = len(self.entries) - 1
+        elif self.index > 0:
+            self.index -= 1
+        else:
+            return self.entries[self.index]
+        return self.entries[self.index]
 
-    def handle_key(key: Key) -> None:
-        nonlocal turn_task, scroll_offset
-        match key.name:
-            case "text":
-                editor.insert(key.text)
-            case "paste":
-                _insert_paste(key.text)
-            case "newline":
-                editor.newline()
-            case "submit":
-                submit()
-            case "scroll_up":
-                scroll_offset += 1  # wheel up: look further back
-            case "scroll_down":
-                scroll_offset = max(0, scroll_offset - 1)  # wheel down: back toward the tail
-            case "cancel":
-                if turn_task is not None:
-                    turn_task.cancel()
-                elif editor.text.strip() or editor.has_overflow:
-                    editor.reset()
-            case "quit":
-                if not editor.text.strip() and not editor.has_overflow:
-                    submissions.put_nowait(None)
-            case _:
-                if (move := _ARROW_MOVES.get(key.name)) is not None:
-                    editor.move(*move)
-                elif action := _EDITOR_ACTIONS.get(key.name) or _CTRL_ARROW_ACTIONS.get(key.name):
-                    editor._yank.clear()  # any edit invalidates the kill ring
-                    getattr(editor, action)()
+    def next(self) -> str | None:
+        """Step one forward; returns the entry, or the saved draft when back
+        on the live buffer (index -1 means "draft", not "nothing")."""
+        if self.index == -1:
+            return None
+        self.index += 1
+        if self.index == len(self.entries):
+            self.index = -1
+            return self.draft
+        return self.entries[self.index]
 
-    def submit() -> None:
-        # The full buffer goes to the model, overflow rows included; only the
-        # display collapses them.
-        nonlocal scroll_offset
-        text = ("\n".join(editor._overflow + editor.lines)).strip()
-        if text:
-            editor.reset()
-            scroll_offset = 0  # a new message always starts at the tail
-            submissions.put_nowait(text)
 
-    def on_stdin() -> None:
+# ------------------------------------------------------- event pipeline
+
+
+class Repl:
+    """The agent-event pipeline: events in, transcript lines + live fragment out.
+
+    Deliberately widget-free (pure state): Textual never touches it, so the
+    whole streaming/ordering/thoughts/recap logic stays unit-testable. The
+    app sets `on_update` and drains `screen`/`live` into widgets after every
+    event.
+    """
+
+    def __init__(self, agent: Agent) -> None:
+        self.agent = agent
+        self.screen = Screen()
+        self.markdown = Markdown()
+        self.on_update: Callable[[], None] | None = None  # app hook: sync widgets
+        self.live = ""  # in-progress streamed line, shown grey (word-by-word)
+        self.live_tone = GREY  # color of the live line (thought tone while reasoning)
+        self.thoughts = ""  # reasoning buffer, committed as a block when reasoning ends
+        self.recap = False  # current response is a ✦ recap block (tone applied below)
+        self.recap_md: Markdown | None = None  # recap-tone renderer while a recap streams
+        self.answer_seen = False  # text of the current response has started
+
+    # -- transcript ----------------------------------------------------------
+
+    def add_user(self, text: str) -> None:
+        """Echo the submitted instruction into the transcript."""
+        self.screen.blank_before()
+        lines = text.splitlines()
+        self.screen.add(f"{BOLD}{PROMPT}❯{RESET} {BOLD}{lines[0]}{RESET}")
+        for line in lines[1:]:
+            self.screen.add(f"{DIM}  {line}{RESET}")
+        self.screen.add("")  # breathing room between the instruction and the reply
+
+    def handle_event(self, event: object) -> None:
+        self._process(event)
+        self._notify()
+
+    def _notify(self) -> None:
+        if self.on_update is not None:
+            self.on_update()
+
+    def _process(self, event: object) -> None:
+        if isinstance(event, ReasoningDelta):
+            # Thoughts stream live in the thought tone; when reasoning ends
+            # (any other event) they commit as a 💭 block — never white.
+            # They bypass the prose renderer: the block is formatted from the
+            # `thoughts` buffer, so feeding the same text to `markdown` would
+            # emit it twice (once here, once inside the block).
+            self.thoughts += event.text
+            self.live = event.text.rsplit("\n", 1)[-1]
+            self.live_tone = THOUGHT
+            return
+        if self.thoughts:
+            self._end_thoughts()  # answer text or a tool call closes the thoughts block
+        if isinstance(event, TextDelta):
+            if not self.answer_seen:
+                self.answer_seen = True
+                self._start_recap(event.text)  # a leading summary/recap heading starts a ✦ block
+            # Word-by-word streaming: completed lines go to the screen styled;
+            # the partial line stays live until its \n arrives.
+            if self.recap:
+                completed, self.live = self._recap_stream(event.text)
+                self.live_tone = RECAP
+            else:
+                completed, self.live = self.markdown.stream(event.text)
+                self.live_tone = GREY
+            self.screen.extend(completed)
+            return
+        if isinstance(event, ToolStarted):
+            self.answer_seen = False  # a tool round resets the recap guess
+            self.recap = False  # a tool block ends any recap in progress
+            self.recap_md = None
+        # Blocks (tools, compaction, errors) end the live line: whatever is
+        # still in flight must land *before* the block, otherwise the next
+        # streamed line gets spliced onto it ("about this" + "checking").
+        self._close_live_line()
+        render_event(self.screen, self.markdown, event, PREVIEW_COLS)
+
+    def _close_live_line(self) -> None:
+        """Commit the half-streamed line so a block can follow it cleanly.
+
+        The renderer only emits a line once its newline arrives; a tool call
+        can land mid-line, so the fragment has to be flushed here (and the
+        recap renderer with it) before the block is rendered.
+        """
+        self.screen.extend(self.markdown.flush())
+        if self.recap_md is not None:
+            self.screen.extend(self.recap_md.flush())
+            self.recap_md = None
+        self.live = ""
+        self.live_tone = GREY
+
+    def _start_recap(self, first_text: str) -> None:
+        """Start a ✦ recap block when the response opens with a summary line.
+
+        The end-of-turn summary is called a *recap* here. Detection is
+        conservative: only a leading heading/bold line that is nothing but
+        the word counts ("Summary:", "Recap", "**Wrap-up**", ...); everything
+        after it streams in recap tone below the block header.
+        """
+        first_line = first_text.split("\n", 1)[0]
+        if not _RECAP_RE.match(_strip_style(first_line).strip()):
+            return
+        self.recap = True
+        self.recap_md = Markdown()
+        self.recap_md.with_tone(RECAP)
+        self.screen.blank_before()
+        self.screen.add(format_block_header("✦", "recap", RECAP))
+
+    def _recap_stream(self, text: str) -> tuple[list[str], str]:
+        """Stream text inside the recap block (recap tone, heading skipped)."""
+        assert self.recap_md is not None
+        completed = self.recap_md.feed(text)
+        # Drop the block's own heading: the ✦ recap header already says it.
+        if completed and _RECAP_RE.match(_strip_style(completed[0]).strip()):
+            completed = completed[1:]
+        return completed, self.recap_md._partial
+
+    def _end_thoughts(self) -> None:
+        """Commit the accumulated reasoning as a 💭 thoughts block (once)."""
+        text = self.thoughts.strip()
+        self.thoughts = ""
+        self.live = ""
+        self.live_tone = GREY
+        if not text:
+            return
+        self.screen.blank_before()
+        self.screen.extend(format_thoughts(text, PREVIEW_COLS))
+        self.screen.add("")  # breathing room before the answer/tool block
+
+    # -- turn lifecycle ------------------------------------------------------
+
+    async def run_turn(self, text: str) -> None:
+        """Drive one agent turn through the pipeline."""
         try:
-            data = os.read(fd, 65536)
-        except OSError:
+            async for event in self.agent.chat(text):
+                self.handle_event(event)
+        except asyncio.CancelledError:
+            self.interrupted()
+        finally:
+            self.end_turn()
+            self._notify()
+
+    def end_turn(self) -> None:
+        """Close out a turn: commit trailing thoughts/recap, never drop a partial line."""
+        self._end_thoughts()
+        if self.recap and self.recap_md:
+            self.screen.extend(self.recap_md.flush())
+            self.recap_md = None
+        self.live = ""
+        self.live_tone = GREY
+        self.recap = False
+        self.answer_seen = False
+        self.screen.extend(self.markdown.flush())
+
+    def interrupted(self) -> None:
+        """After a cancelled turn: repair the session and say so."""
+        self._end_thoughts()
+        self.screen.extend(self.markdown.flush())
+        repair_interrupted(self.agent)
+        self.screen.add(f"{DIM}(interrupted){RESET}")
+
+
+# ------------------------------------------------------- textual widgets
+
+
+class PromptArea(TextArea):
+    """The prompt box: enter sends, up/down recall history at the buffer
+    edges (Textual's TextArea has no history of its own). ctrl+j inserts a
+    newline, ctrl+a/ctrl+e jump to the ends of the whole prompt (Home/End
+    stay line-local); everything else (editing, paste, undo) is stock
+    TextArea."""
+
+    BINDINGS = [
+        Binding("ctrl+j", "newline", "insert newline"),
+        Binding("up", "history_up", "previous prompt"),
+        Binding("down", "history_down", "next prompt"),
+    ]
+
+    async def _on_key(self, event: events.Key) -> None:
+        # These are handled here, *not* as bindings: the app checks bindings
+        # around the widget's key handling, and a priority binding for enter
+        # would fire before queued character inserts land (a fast "type text
+        # + enter" burst could then submit empty or half-typed). Handling the
+        # keys in the widget's own handler keeps the event stream in order.
+        if event.key == "enter":
+            event.stop()
+            # suppress the base-class handlers: TextArea would otherwise
+            # insert a newline for "enter" *after* we submit
+            event.prevent_default()
+            self.action_submit()
             return
-        if not data:
-            submissions.put_nowait(None)
+        if event.key == "ctrl+a":
+            # the start of the whole prompt, not just the line (Home: line)
+            event.stop()
+            event.prevent_default()
+            self.cursor_location = (0, 0)
             return
-        for key in parser.feed(data):
-            handle_key(key)
+        if event.key == "ctrl+e":
+            # ... and the end of the whole prompt (End: line)
+            event.stop()
+            event.prevent_default()
+            last = self.document.line_count - 1
+            self.cursor_location = (last, len(self.document[last]))
+            return
+        await super()._on_key(event)
 
-    async def tick() -> None:
-        while True:
-            render()
-            await asyncio.sleep(TICK_SECONDS)
+    def _fit(self) -> None:
+        """Size the box to its content: one row to start, up to MAX_PROMPT_ROWS.
 
-    def banner() -> None:
-        width = min(shutil.get_terminal_size().columns - 4, 64)
-        title = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM}  a minimal coding agent{RESET}"
-        screen.add("")
-        screen.add(f"  {DIM}╭{'─' * width}╮{RESET}")
-        screen.add(f"  {DIM}│{RESET}{title}{' ' * max(0, width - _width(title))}{DIM}│{RESET}")
-        screen.add(f"  {DIM}╰{'─' * width}╯{RESET}")
-        screen.add(f"  {DIM}model {agent.provider.model} · {agent.provider.base_url}{RESET}")
-        screen.add(f"  {DIM}session {agent.session.path.name} · {agent.cwd}{RESET}")
-        screen.add(f"  {DIM}/help  /tools  /stats  /new  /exit{RESET}")
-        screen.add("")
+        The count is of *visual* rows (`wrapped_document.height`), so a line
+        longer than the box soft-wraps into another row and the box grows to
+        show it — instead of hiding the wrapped text behind a one-row window.
+        """
+        rows = max(1, self.wrapped_document.height)
+        self.styles.height = min(rows, MAX_PROMPT_ROWS) + 2  # +2: border rows
 
-    async def main_loop() -> None:
-        nonlocal branch, phase, turn_task
-        while True:
-            item = await submissions.get()
-            if item is None:  # ctrl+d / EOF
-                return
-            # Exactly one blank line between previous content and this instruction.
-            if screen.lines and screen.lines[-1] != "":
-                screen.add("")
-            lines = item.splitlines()
-            screen.add(f"{BOLD}{PROMPT}❯{RESET} {BOLD}{lines[0]}{RESET}")
-            for line in lines[1:]:
-                screen.add(f"{DIM}  {line}{RESET}")
-            screen.add("")  # breathing room between the instruction and the reply
-            if item.startswith("/"):
-                if not run_command(agent, screen.add, item):
-                    return
-                continue
-            phase = "chat"
-            turn_task = asyncio.create_task(run_turn(item))
-            await turn_task
-            turn_task = None
-            phase = "input"
-            branch = git_branch(agent.cwd)  # the agent may have committed
+    def _on_resize(self) -> None:
+        super()._on_resize()  # re-wrap the document at the new width
+        self._fit()  # ... and refit the box to the new wrap
 
-    loop = asyncio.get_running_loop()
-    # alt screen + bracketed paste + X10 mouse reporting (wheel scrolls the body)
-    sys.stdout.write("\033[?1049h\033[2J\033[?2004h\033[?1000h\033[?1006h")
-    tty.setraw(fd)
-    loop.add_reader(fd, on_stdin)
-    ticker = asyncio.create_task(tick())
-    try:
-        banner()
-        await main_loop()
-    finally:
-        ticker.cancel()
-        loop.remove_reader(fd)
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        with suppress(asyncio.CancelledError):
-            await ticker
-        sys.stdout.write("\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[?1049l")
-        sys.stdout.flush()
+    # Textual resolves a binding's action on the widget that declares it
+    # (not up the DOM), so the app-owned ones are thin delegates.
+
+    def action_newline(self) -> None:
+        self.insert("\n")
+
+    def action_submit(self) -> None:
+        self.app.action_submit()
+
+    def action_history_up(self) -> None:
+        self.app.action_history_up()
+
+    def action_history_down(self) -> None:
+        self.app.action_history_down()
+
+
+class ManivelleApp(App[None]):
+    """The full-screen REPL: status bar, transcript log, live line, prompt.
+
+    All terminal mechanics (alt screen, raw keys, bracketed paste, mouse
+    scrolling, wrapping) belong to Textual; this class only wires the agent
+    pipeline (`Repl`) to widgets and runs turns as workers.
+    """
+
+    TITLE = "manivelle"
+
+    CSS = """
+    #bar { height: 1; background: $boost; }
+    #bar-title { width: 1fr; }
+    #bar-stats { width: auto; }
+    #motd { height: auto; }
+    /* No scrollbar: the tail is always visible, and scrolling up parks the
+       view (the scrollbar-gutter would otherwise steal two columns). */
+    #log { height: 1fr; overflow-y: auto; scrollbar-size: 0 0; }
+    #live { height: auto; display: none; }
+    #hint { height: 1; color: $text-muted; }
+    #input { height: 3; border: round $accent; }  /* +2: the border rows */
+    """
+
+    BINDINGS = [
+        Binding("ctrl+c", "interrupt", "interrupt / copy / clear", priority=True),
+        Binding("ctrl+d", "exit_app", "quit", priority=True),
+    ]
+
+    def __init__(self, agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
+        super().__init__()
+        self.agent = agent
+        self.repl = Repl(agent)
+        self.history = PromptHistory()
+        self.branch = git_branch(agent.cwd)
+        self.banner_flavor = banner_flavor  # MOTD art flavor (see banner.py)
+        self._frame = 0  # MOTD animation frame
+        self._sent = 0  # transcript lines already written to the log
+        self._seen = 0  # Screen.serial at the last sync
+        self._busy = False
+        self._pending: list[str] = []  # prompts submitted mid-turn, run after it
+        self._turn: Worker | None = None
+        self._motd_timer: Timer | None = None  # the MOTD animation clock
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="bar"):
+            yield Static("", id="bar-title", markup=False)
+            yield Static("", id="bar-stats", markup=False)
+        yield Static("", id="motd", markup=False)
+        yield Log(id="log", max_lines=MAX_BODY_LINES, wrap=True)
+        yield Static("", id="live", markup=False)
+        yield PromptArea(id="input", placeholder="ask manivelle…  (/help)")
+        yield Static(HINT, id="hint", markup=False)
+
+    async def on_mount(self) -> None:
+        self.repl.on_update = self._sync
+        self._sync()
+        self._refresh_bar()
+        self.query_one("#input", PromptArea).focus()
+        self.set_interval(SPINNER_FRAME_SECONDS, self._refresh_bar)
+        self._refresh_motd()
+        self._start_motd_timer()
+
+    def _start_motd_timer(self) -> None:
+        """Tick the MOTD animation while it has frames left to show.
+
+        `typeout` is a one-shot intro: once it has typed the word it settles
+        into `wave`, which animates forever — so the timer keeps running. A
+        flavor with a finite life stops itself instead of burning CPU on a
+        picture that never changes again.
+        """
+        if not banner.animated(self.banner_flavor) or self._motd_timer is not None:
+            return
+        self._motd_timer = self.set_interval(banner.frame_seconds(self.banner_flavor), self._tick_motd)
+
+    # -- the MOTD -------------------------------------------------------------
+
+    def _motd(self) -> str:
+        """The startup block: ASCII-art wordmark, tagline, and the run's facts.
+
+        The art lives in its own widget (not the transcript) so it can animate
+        without disturbing the log; it hides itself once the user types, when
+        the transcript starts filling the screen.
+        """
+        flavor = banner.resolve(self.banner_flavor)
+        cols = self.size.width if self.is_mounted else 0
+        lines = banner.banner_lines(flavor, self._frame, cols=cols)
+        if flavor == "none":
+            # no art, but still say who's talking
+            lines = [f"  {BOLD}{BRAND}◆ manivelle{RESET} {DIM}{banner.BANNER_TAGLINE}{RESET}"]
+        lines += [
+            f"  {DIM}model {self.agent.provider.model} · {self.agent.provider.base_url}{RESET}",
+            f"  {DIM}session {self.agent.session.path.name} · {self.agent.cwd}{RESET}",
+            f"  {DIM}/help  /tools  /stats  /new  /exit{RESET}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    @property
+    def _talking(self) -> bool:
+        """Whether the session has left the MOTD alone: any transcript line."""
+        return bool(self.repl.screen.lines)
+
+    def _refresh_motd(self) -> None:
+        try:
+            motd = self.query_one("#motd", Static)
+        except NoMatches:
+            return  # the app is shutting down
+        talking = self._talking
+        motd.styles.display = "none" if talking else "block"
+        if not talking:
+            motd.update(Text.from_ansi(self._motd()))
+
+    def _tick_motd(self) -> None:
+        """Advance the MOTD animation (it stops for good once the user types)."""
+        if self._talking:
+            return
+        self._frame += 1
+        self._refresh_motd()
+
+    # -- widget sync ---------------------------------------------------------
+
+    def _sync(self) -> None:
+        """Mirror the pipeline into the widgets: new transcript lines, live line."""
+        try:
+            log = self.query_one("#log", Log)
+            live = self.query_one("#live", Static)
+        except NoMatches:
+            return  # the app is shutting down
+        screen = self.repl.screen
+        fresh = screen.lines[self._sent:]
+        # The transcript can shrink under us (TurnDone trims trailing blanks)
+        # or trim its head (MAX_BODY_LINES); either way a rebuild is the answer.
+        if len(screen.lines) < self._sent or screen.serial - self._seen > len(fresh):
+            log.clear()
+            fresh = screen.lines
+            self._sent = 0
+        # No follow-the-tail bookkeeping here: the log is *anchored* (see
+        # selectable_log.Log), so Textual's compositor pins the view to the
+        # bottom while new lines arrive, releases it when the reader scrolls
+        # up, and re-anchors when they come back down.
+        for line in fresh:
+            log.write(Text.from_ansi(line))
+        self._sent = len(screen.lines)
+        self._seen = screen.serial
+        if self.repl.live:
+            live.update(Text.from_ansi(f"{self.repl.live_tone}{self.repl.live}{RESET}"))
+            live.styles.display = "block"
+        else:
+            live.update("")
+            live.styles.display = "none"
+        self._refresh_motd()  # the MOTD yields the screen to the transcript
+
+    def _refresh_bar(self) -> None:
+        try:
+            bar_title = self.query_one("#bar-title", Static)
+            bar_stats = self.query_one("#bar-stats", Static)
+        except NoMatches:
+            return  # the timer fired during app teardown
+        title = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM} · {self.agent.provider.model}{RESET}"
+        if self.branch:
+            title += f"{DIM} · {RESET}{ACCENT}{self.branch}{RESET}"
+        right = ""
+        if self._busy:
+            frame = Spinner.FRAMES[int(time.monotonic() / SPINNER_FRAME_SECONDS) % len(Spinner.FRAMES)]
+            right = f"{ACCENT}{frame}{RESET} "
+        right += " · ".join(status_pieces(self.agent, cache=self.agent.show_cache_share))
+        bar_title.update(Text.from_ansi(title))
+        bar_stats.update(Text.from_ansi(right))
+
+    # -- input ---------------------------------------------------------------
+
+    def action_submit(self) -> None:
+        area = self.query_one("#input", PromptArea)
+        text = area.text.strip()
+        if not text:
+            return
+        self.history.add(text)
+        area.text = ""
+        self.repl.add_user(text)
+        if text.startswith("/"):
+            if not run_command(self.agent, self.repl.screen.add, text):
+                self.exit()
+        else:
+            self._start_turn(text)
+        self._sync()
+
+    def action_interrupt(self) -> None:
+        if self._turn is not None and not self._turn.is_finished:
+            self._turn.cancel()
+            return
+        # ctrl+c doubles as "copy" while text is selected in the transcript;
+        # only when nothing is selected does it clear the prompt.
+        if (selected := self.screen.get_selected_text()) is not None:
+            self.copy_to_clipboard(selected)
+            return
+        self.query_one("#input", PromptArea).text = ""
+        self.history.index = -1
+        self.history.draft = ""
+
+    def action_exit_app(self) -> None:
+        self.exit()
+
+    def action_history_up(self) -> None:
+        area = self.query_one("#input", PromptArea)
+        if area.cursor_location[0] == 0 and (entry := self.history.prev(area.text)) is not None:
+            self._recall(area, entry)
+        else:
+            area.action_cursor_up()
+
+    def action_history_down(self) -> None:
+        area = self.query_one("#input", PromptArea)
+        last_row = max(0, int(area.virtual_size.height) - 1)
+        if area.cursor_location[0] >= last_row and self.history.index != -1:
+            if (entry := self.history.next()) is not None:
+                self._recall(area, entry)
+        else:
+            area.action_cursor_down()
+
+    def _recall(self, area: PromptArea, entry: str) -> None:
+        area.text = entry
+        lines = entry.splitlines() or [""]
+        area.cursor_location = (len(lines) - 1, len(lines[-1]))  # (row, column)
+
+    @on(PromptArea.Changed)
+    def _grow(self, event: PromptArea.Changed) -> None:
+        """The prompt box grows with its content: one row to start, up to five.
+
+        Height follows *visual* rows: a long line that soft-wraps past the
+        right edge grows the box just like an explicit newline does. Past the
+        cap the box holds still and the text scrolls inside it, so a long
+        paste can never eat the transcript.
+        """
+        event.text_area._fit()
+
+    # -- turns ---------------------------------------------------------------
+
+    def _start_turn(self, text: str) -> None:
+        if self._turn is not None and not self._turn.is_finished:
+            self._pending.append(text)  # runs after the current turn finishes
+            return
+        self._busy = True
+        self._refresh_bar()
+        self._turn = self.run_worker(self._run(text))
+
+    async def _run(self, text: str) -> None:
+        try:
+            await self.repl.run_turn(text)
+        except Exception as exc:  # a stray bug must not kill the whole UI
+            self.repl.screen.blank_before()
+            self.repl.screen.add(f"  {ERR}✗ {exc}{RESET}")
+            self._sync()
+        finally:
+            self._busy = False
+            self.branch = git_branch(self.agent.cwd)  # the agent may have committed
+            self._refresh_bar()
+            if self._pending:
+                self._start_turn(self._pending.pop(0))
+
+
+async def fullscreen_repl(agent: Agent, banner_flavor: str = banner.BANNER_DEFAULT) -> None:
+    await ManivelleApp(agent, banner_flavor).run_async()

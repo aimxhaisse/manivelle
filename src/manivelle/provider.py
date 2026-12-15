@@ -88,6 +88,10 @@ def _parse_chunk(chunk: dict[str, Any]) -> list[Delta]:
     out: list[Delta] = []
     if text := delta.get("content"):
         out.append(Delta(text=text))
+    if reasoning := delta.get("reasoning") or delta.get("reasoning_content"):
+        # Reasoning/"thinking" output (DeepSeek, OpenRouter, vLLM, ollama...):
+        # streamed as a separate channel so the UI can show it as thoughts.
+        out.append(Delta(reasoning=reasoning))
     for tc in delta.get("tool_calls") or []:
         function = tc.get("function") or {}
         out.append(
