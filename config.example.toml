@@ -5,9 +5,6 @@ model = "qwen4-35b-a3"
 base_url = "http://localhost:4000/v1"
 api_key = "sk-..."
 
-# Startup MOTD art: wave | breathe | typeout | plain | none
-banner = "typeout"
-
 # Context management (pi-style auto-compaction):
 # when the last request's prompt tokens reach compact_at * context_window,
 # older messages are summarized into a single summary entry, keeping the

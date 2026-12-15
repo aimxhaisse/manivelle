@@ -20,7 +20,7 @@ src/manivelle/
   markdown.py   incremental markdown → ANSI renderer (shared by TUI & line mode)
   ansi.py       colors, display-width math, truncation
   tui.py        full-screen TUI: Textual app + the agent-event pipeline
-  banner.py     the MOTD wordmark and its color flavors
+  banner.py     the MOTD wordmark and its type-out intro
   selectable_log.py  the transcript widget: scrollable, selectable, copyable
   cli.py        argument parsing, print mode, line-mode REPL
 ```
@@ -50,8 +50,6 @@ model = "qwen4-35b-a3"
 base_url = "http://blitzcrank:4000/v1"
 api_key = "sk-..."
 
-banner = "wave"    # startup MOTD art: wave|breathe|typeout|plain|none
-
 # pi-style auto-compaction (see below)
 context_window = 400_000
 compact_at = 0.85
@@ -60,7 +58,7 @@ compact_keep = 6
 
 Precedence: **CLI flags > env vars > config file > defaults**.
 Env vars: `MANIVELLE_API_KEY` (or `OPENAI_API_KEY`), `MANIVELLE_MODEL`,
-`MANIVELLE_BASE_URL`, `MANIVELLE_BANNER`. See `config.example.toml`.
+`MANIVELLE_BASE_URL`. See `config.example.toml`.
 Context files: `PI.md` / `AGENT.md` in the working directory are appended
 to the system prompt automatically.
 
@@ -210,27 +208,14 @@ REPL commands: `/help`, `/tools`, `/stats`, `/nocache`, `/new` (fresh session + 
 ### The MOTD
 
 The startup block is a figlet-style wordmark that yields the screen to the
-transcript as soon as you type. The **glyphs never change** — the flavors
-animate *color* over the fixed artwork, because recoloring characters into
-shade blocks (`░▒▓█`) turns the word into unreadable mush. Pick a flavor with
-`--banner`, `MANIVELLE_BANNER`, or `banner = "..."` in the config:
-
-| flavor | what it does |
-|---|---|
-| `typeout` | (default) the word types itself out once, then settles into `wave` |
-| `wave` | a bright band of color sweeps diagonally across the word |
-| `breathe` | the whole word pulses between dim and brand, slowly |
-| `plain` | the wordmark in the brand violet, static |
-| `none` | no art (just the `◆ manivelle` header line) |
-
-```bash
-manivelle                 # typeout, then wave
-manivelle --banner wave   # skip the intro
-```
+transcript as soon as you type. The word types itself out once, left to right,
+then stays as a finished picture; the **glyphs never change** — only color
+moves over the fixed artwork, because recoloring characters into shade blocks
+(`░▒▓█`) turns the word into unreadable mush. There's one banner, not a menu:
+no flag, no env var, no config key.
 
 The compact wordmark is drawn at every width (the big one only appears above
-120 columns); below ~30 columns there's no art at all. An unknown name falls
-back to `plain` rather than failing.
+120 columns); below ~30 columns there's no art at all.
 
 ## Tests
 
