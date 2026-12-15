@@ -11,10 +11,11 @@ drag inside it selects nothing. `Log` keeps the same call shape (`write`,
   - every strip is offset-tagged, which is what lets a drag land on real
     (line, column) pairs instead of empty space.
 
-Tail-following is Textual's native scroll *anchoring* (`anchor()`): the
-compositor pins the view to the bottom while new lines arrive, releases it
-when the reader scrolls up, and re-anchors when they return — no manual
-follow-the-tail bookkeeping.
+Tail-following is `auto_scroll`, the same flag Textual's own `Log` uses: a new
+line scrolls the view to the bottom, and a reader who scrolls up is left alone
+until they come back down. (Scroll *anchoring* does not do this here: it only
+re-claims the bottom after the reader returns, and this view hides its
+scrollbar, so there is no drag that would ever re-anchor it.)
 
 Lines wrap at the view width like the old `RichLog` did: the widget keeps the
 logical lines (the source of truth for copying) plus a flat list of display
@@ -64,6 +65,7 @@ class Log(ScrollView, can_focus=True):
         *,
         max_lines: int | None = None,
         wrap: bool = True,
+        auto_scroll: bool = True,
         name: str | None = None,
         id: str | None = None,
         classes: str | None = None,
@@ -74,6 +76,7 @@ class Log(ScrollView, can_focus=True):
         Args:
             max_lines: Maximum number of lines kept (`None`: unbounded).
             wrap: Wrap lines wider than the view (off: one row per line).
+            auto_scroll: Follow the tail with new lines (`False`: stay put).
             name: The name of the log.
             id: The ID of the log in the DOM.
             classes: Any CSS classes.
@@ -82,6 +85,10 @@ class Log(ScrollView, can_focus=True):
         super().__init__(name=name, id=id, classes=classes, disabled=disabled)
         self.max_lines = max_lines
         self.wrap = wrap
+        self.auto_scroll = auto_scroll
+        """Follow the tail: new lines scroll to the bottom (see `write`)."""
+        self._parked = False
+        """Has the reader scrolled up? (see `watch_scroll_y`)"""
         self.lines: list[Text] = []
         """The logical lines currently in the log, in order (copy source)."""
         self._rows: list[Text] = []
@@ -94,11 +101,13 @@ class Log(ScrollView, can_focus=True):
         self._width = 0
         """The widest logical line: the virtual width when `wrap` is off."""
 
-    def write(self, content: Text | str) -> "Log":
+    def write(self, content: Text | str, scroll_end: bool | None = None) -> "Log":
         """Append one line (or a multi-line renderable) to the log.
 
         Args:
             content: A `rich.text.Text` (ANSI already parsed) or a string.
+            scroll_end: Follow the tail with this write (`None`: follow unless
+                the reader has scrolled up, as Textual's own `Log` does).
         """
         first = len(self.lines)
         for line in _as_lines(content):
@@ -109,24 +118,37 @@ class Log(ScrollView, can_focus=True):
         else:
             self._wrap_rows(first)  # only the new lines need wrapping
         self._update_size()
+        follow = self.auto_scroll if scroll_end is None else scroll_end
+        if follow and self._following:
+            # The tail, as Textual's Log does. Deferred until after the refresh:
+            # `max_scroll_y` (what the scroll clamps to) is only known once the
+            # new content has been laid out, so an immediate scroll would be
+            # clamped to the *old* height and land a frame behind.
+            self.scroll_end(animate=False)
         return self
 
     def on_mount(self) -> None:
-        """Anchor to the tail: new lines keep the view pinned to the bottom
-        until the reader scrolls up (Textual's native scroll anchoring)."""
+        """Start at the tail, where a transcript is read from."""
         super().on_mount()
-        self.anchor()
+        self.scroll_end(animate=False)
+
+    @property
+    def _following(self) -> bool:
+        """Whether new lines should move the view: never while the reader is parked above."""
+        return self.auto_scroll and not self._parked
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        """Restore anchor re-acquisition that `ScrollView` drops.
+        """Track whether the reader is at the tail (where a transcript is read from).
 
-        Textual's `Widget.watch_scroll_y` re-anchors once the reader is back
-        at the bottom, but `ScrollView` shadows that watcher without the
-        check — and without a scrollbar to drag, the log would stay
-        un-anchored forever after one scroll up. This puts it back.
+        Scrolling up parks the view — new lines must not yank the reader back —
+        and reaching the bottom again resumes following. Deliberately simple:
+        no scroll anchoring, which would only re-claim the bottom after the
+        reader returns (and this view hides the scrollbar that would trigger it).
         """
-        super().watch_scroll_y(old_value, new_value)
-        self._check_anchor()
+        if new_value >= self.max_scroll_y:
+            self._parked = False  # back at the bottom: follow again
+        elif new_value < old_value:
+            self._parked = True  # the reader scrolled up: leave them be
 
     def clear(self) -> "Log":
         """Empty the log (and drop any selection inside it)."""

@@ -84,9 +84,11 @@ manivelle --resume 3fd7027b3b42     # a specific one (id prefix or path)
 manivelle --session path/to/file.json
 ```
 
-The menu is a Textual list — one row per session (id, when, model, size, and
-what it was about), esc takes the most recent. With stdout piped there is no
-menu to draw, so the list is printed and an id is read instead.
+The menu is a full-screen Textual `DataTable`: one row per session (id, when,
+model, and what was asked), the cursor and the highlight are the widget's own,
+and on a narrow terminal the topic column is the one that goes. esc takes the
+most recent. With stdout piped there is no menu to draw, so the list is printed
+and an id is read instead.
 
 Resuming restores the whole conversation: the model sees the earlier messages,
 the accounting continues where it left off, and the transcript is replayed —

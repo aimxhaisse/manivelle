@@ -10,12 +10,12 @@ from pathlib import Path
 
 from pydantic import BaseModel
 from textual import events
-from textual.widgets import ListView
+from textual.widgets import DataTable
 from manivelle.selectable_log import Log
 
 from manivelle import banner
 from manivelle.agent import Agent
-from manivelle.session import Session
+from manivelle.session import Session, list_sessions
 from manivelle.tui import (
     MAX_PROMPT_ROWS,
     ManivelleApp,
@@ -635,6 +635,44 @@ def test_resume_command_switches_session() -> None:
     asyncio.run(scenario())
 
 
+def test_the_transcript_follows_the_live_line_while_thoughts_stream() -> None:
+    """The live thoughts line is the tail: the view stays on it, buffer or no buffer.
+
+    A thoughts-only response commits nothing until the answer starts, so the
+    only thing moving is the live line below the log — and the view has to keep
+    up with it (this is what made a long thinking pause look frozen).
+    """
+    from manivelle.agent import Agent
+
+    class Thinking:
+        model = "fake"
+        base_url = "http://x"
+
+        async def stream(self, messages, tools):
+            for i in range(400):
+                await asyncio.sleep(0)
+                yield Delta(reasoning=f"thought {i} " + "z" * 30)
+            yield Delta(text="the answer\n")
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(Thinking(), cwd=Path(tmp), tools=[])
+            app = ManivelleApp(agent)
+            async with app.run_test(size=(100, 24)) as pilot:
+                app.query_one("#input", PromptArea).insert("think")
+                await pilot.press("enter")
+                for _ in range(4):  # sample while the turn is still streaming
+                    await asyncio.sleep(0.05)
+                    log = app.query_one("#log", Log)
+                    assert log.scroll_offset.y >= log.max_scroll_y  # pinned to the tail
+                await app._turn.wait()
+                await pilot.pause()
+                assert log.scroll_offset.y >= log.max_scroll_y
+                assert "the answer" in _plain(app)
+
+    asyncio.run(scenario())
+
+
 def test_the_status_bar_names_the_session() -> None:
     """Which conversation you are in — and the id `--resume` wants — is always visible."""
 
@@ -740,11 +778,12 @@ def test_the_picker_chooses_with_the_arrow_keys() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             infos = _infos(Path(tmp), "the first", "the second", "the third")
             app = SessionPicker(infos)
-            async with app.run_test(size=(90, 12)) as pilot:
-                picker = app.query_one("#picker", ListView)
+            async with app.run_test(size=(90, 14)) as pilot:
+                table = app.query_one("#picker", DataTable)
+                assert table.row_count == 3  # one row per stored session
                 await pilot.press("down")
                 await pilot.pause()
-                assert picker.index == 1  # the cursor moves
+                assert table.cursor_row == 1  # the cursor moves
                 await pilot.press("enter")
                 await pilot.pause()
                 assert app.chosen is infos[1]
@@ -767,27 +806,53 @@ def test_the_picker_can_be_cancelled() -> None:
     asyncio.run(scenario())
 
 
-def test_a_picker_row_fits_the_terminal() -> None:
-    """Rows are one line each: the topic gives way first, the facts never do."""
-    from manivelle.session import SessionInfo
-    from manivelle.tui import session_row
+def test_the_picker_fills_the_screen() -> None:
+    """No floating box: the list runs edge to edge, top to bottom."""
 
-    info = SessionInfo(
-        path=Path("x.json"),
-        id="bcb661dbf84c",
-        created="2026-12-15T18:02:00+00:00",
-        model="model-3",
-        entries=137,
-        turns=42,
-        prompt_tokens=123_456,
-        title="Ok let's make sure sessions are properly implemented and restorable",
-    )
-    room = 104  # the content width: the border and the cursor's cell, as the picker passes it
-    wide, narrow = _strip_style(session_row(info, room)), _strip_style(session_row(info, 55))
-    assert "restorable" not in wide and "restorable" not in narrow  # the topic is cut
-    assert "137 entries" in narrow and "bcb661dbf84c" in narrow  # the facts survive
-    assert "\n" not in wide + narrow
-    assert _width(session_row(info, room)) <= room + 2  # the highlight cursor needs its cell
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infos = _infos(Path(tmp), "the first", "the second")
+            app = SessionPicker(infos)
+            async with app.run_test(size=(100, 20)) as pilot:
+                table = app.query_one("#picker", DataTable)
+                assert table.region.width == 100  # the full width, no margins
+                assert table.region.y == 1  # right under the header
+                assert table.region.height == 18  # ... and down to the hint
+                assert app.query_one("#picker-hint").region.y == 19
+
+    asyncio.run(scenario())
+
+
+def test_the_picker_drops_the_topic_before_the_facts() -> None:
+    """A narrow terminal gives up the topic column, never the identifying ones."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _infos(Path(tmp), "a long question about the session layer and resumes")
+            app = SessionPicker(list_sessions(Path(tmp) / ".manivelle" / "sessions"))
+            async with app.run_test(size=(60, 14)) as pilot:
+                labels = [c.label.plain for c in app.query_one("#picker", DataTable).ordered_columns]
+                assert "what was asked" not in labels
+                assert labels[:2] == ["session", "when"]
+
+    asyncio.run(scenario())
+
+
+def test_the_picker_shows_the_facts_and_the_topic() -> None:
+    """Every session row carries its id, when, model, and what was asked."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infos = _infos(Path(tmp), "the question that was asked")
+            app = SessionPicker(infos)
+            async with app.run_test(size=(100, 14)) as pilot:
+                table = app.query_one("#picker", DataTable)
+                row = table.get_row(infos[0].id)  # rows are keyed by session id
+                assert len(row) == 4  # session · when · model · topic
+                assert row[0] == infos[0].id[:12]
+                assert "the question that was asked" in str(row[3])
+
+    asyncio.run(scenario())
 
 
 def _strip_style(line: str) -> str:
