@@ -23,7 +23,8 @@ Contents, in the order a turn meets them:
     finished lines, with `render_event` filling it;
   - `run_command` (the /commands, including `/resume`), `PromptHistory`,
     `replay_session` (an old session's log rendered back into the transcript),
-    and `Repl`, the widget-free event pipeline;
+    `SessionPicker` (the menu `--resume` without an id opens), and `Repl`, the
+    widget-free event pipeline;
   - the widgets: `PromptArea` (the editor box) and `ManivelleApp`, which
     wires it all together (MOTD, widget sync, input, turns).
 """
@@ -47,14 +48,14 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
-from textual.widgets import Static, TextArea
+from textual.widgets import ListItem, ListView, Static, TextArea
 from textual.timer import Timer
 from textual.worker import Worker
 
 from . import banner
 from .agent import Agent
 from .selectable_log import Log
-from .session import Session, SessionError, latest_session, list_sessions
+from .session import Session, SessionError, SessionInfo, latest_session, list_sessions, one_line
 from .ansi import (
     ACCENT,
     ANSI_RE,
@@ -1114,6 +1115,95 @@ class ManivelleApp(App[None]):
             self._refresh_bar()
             if self._pending:
                 self._start_turn(self._pending.pop(0))
+
+
+class SessionPicker(App[None]):
+    """Choose which session to resume: `--resume` with no id lands here.
+
+    One row per stored session — id, when, model, size, and what it was about —
+    navigated with up/down, opened with enter. Cancel (esc) resumes the most
+    recent one, which is what `--continue` does.
+    """
+
+    CSS = """
+    #picker-title { height: 1; background: $boost; text-style: bold; padding: 0 1; }
+    #picker { height: 1fr; border: round $accent; }
+    /* Rows carry no padding of their own: the width they are built for already
+       accounts for the border and the cursor, so nothing gets pushed out. */
+    #picker ListItem { height: 1; }
+    #picker ListItem.-highlight { text-style: bold; }
+    #picker-hint { height: 1; color: $text-muted; padding: 0 1; }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "resume the latest", priority=True)]
+
+    def __init__(self, infos: list[SessionInfo]) -> None:
+        super().__init__()
+        self.infos = infos
+        self.chosen: SessionInfo | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"resume a session · {len(self.infos)} stored", id="picker-title", markup=False)
+        yield ListView(*self._rows(), id="picker")
+        yield Static("enter resume · up/down choose · esc the latest · ctrl+c quit", id="picker-hint", markup=False)
+
+    def _rows(self) -> list[ListItem]:
+        """The rows at the current width (rebuilt on resize; see `_on_resize`)."""
+        cols = max(20, self.size.width - 3)  # the border's two columns and the cursor's cell
+        return [_session_row(info, cols) for info in self.infos]
+
+    def on_mount(self) -> None:
+        self.query_one("#picker", ListView).focus()
+
+    def _on_resize(self, event: events.Resize) -> None:
+        """Refit the rows: the topic is the only part that depends on the width."""
+        picker = self.query_one("#picker", ListView)
+        index = picker.index
+        picker.clear()
+        for row in self._rows():
+            picker.mount(row)
+        picker.index = index  # keep the cursor where the reader left it
+
+    @on(ListView.Selected)
+    def _chosen(self, event: ListView.Selected) -> None:
+        index = self.query_one("#picker", ListView).index
+        self.chosen = self.infos[index] if index is not None and index < len(self.infos) else None
+        self.exit()
+
+    def action_cancel(self) -> None:
+        self.chosen = None  # the caller falls back to the latest session
+        self.exit()
+
+
+def session_row(info: SessionInfo, cols: int) -> str:
+    """One session as a single line: id, when, model, size, and its topic.
+
+    Built in pieces so the topic is the only thing that gives way when the
+    terminal is narrow: the facts on the left identify the session, the words
+    on the right just describe it.
+    """
+    size = f"{info.entries} entries · {info.turns} turns · {_fmt_tokens(info.prompt_tokens)} in"
+    head = f"{ACCENT}{info.id[:12]}{RESET} {DIM}{info.when()}{RESET} {info.model or '?'}"
+    facts = f"{info.id[:12]} {info.when()} {info.model or '?'} {size}"  # what the reader must see
+    room = cols - _width(facts) - 3  # the two-space indent and the " · " before the topic
+    tail = f" {DIM}·{RESET} {one_line(info.title, room)}" if room > 8 else ""
+    return f"  {head} {DIM}{size}{RESET}{tail}"
+
+
+def _session_row(info: SessionInfo, cols: int) -> ListItem:
+    """A picker row: one session, on one line, at the current width."""
+    return ListItem(Static(session_row(info, cols), markup=False))
+
+
+async def pick_session(infos: list[SessionInfo]) -> SessionInfo | None:
+    """Ask which session to resume (None: cancel, i.e. take the latest)."""
+    if not infos:
+        return None
+    picker = SessionPicker(infos)
+    await picker.run_async()
+    # `run_async` returns nothing once the app has popped itself: the choice is
+    # whatever the handler stored (None when it was cancelled).
+    return picker.chosen
 
 
 async def fullscreen_repl(agent: Agent) -> None:
