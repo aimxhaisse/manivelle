@@ -1,5 +1,13 @@
 """Command-line interface: argument parsing, agent assembly, print mode,
-and the line-mode REPL (the full-screen TUI lives in tui.py)."""
+and the line-mode REPL (the full-screen TUI lives in tui.py).
+
+Contents: `build_parser` and `make_agent` (flags, config file, env vars, and
+plugin discovery combined into a ready `Agent` — precedence is CLI flag >
+env var > config file > default), `run_prompt` for one-shot print mode
+(raw markdown on stdout so pipes stay clean, notices on stderr), and
+`line_repl`/`print_event` for the fallback REPL used when stdout is piped.
+`main` is the console-script entry point.
+"""
 
 from __future__ import annotations
 
@@ -108,9 +116,6 @@ def make_agent(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> A
     return agent
 
 
-# ------------------------------------------------------------- print mode
-
-
 async def run_prompt(agent: Agent, prompt: str) -> None:
     """One-shot mode: raw markdown to stdout (pipe-friendly), notices to stderr."""
     spinner = Spinner()
@@ -126,9 +131,6 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
         await spinner.stop()
     print()
     print(f"{DIM}{stats_line(agent, cache=True)}{RESET}", file=sys.stderr)
-
-
-# ---------------------------------------------------------- line-mode REPL
 
 
 def print_event(event: object, markdown: Markdown) -> None:

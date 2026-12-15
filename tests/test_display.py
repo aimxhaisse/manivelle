@@ -1,4 +1,10 @@
-"""Tool-call/result formatting, event ordering, and the transcript Screen."""
+"""Tool-call/result formatting, event ordering, and the transcript Screen.
+
+Covers the ⚙ tool header and its dim result gutter, `Screen`'s blank
+handling, and the ordering/spacing rules: a half-streamed line lands
+above the following tool block, and consecutive turns never accumulate a
+double gap.
+"""
 
 from __future__ import annotations
 
@@ -53,9 +59,6 @@ def test_screen_blank_before_is_idempotent() -> None:
     screen.blank_before()
     screen.add("b")
     assert screen.lines == ["a", "", "b"]
-
-
-# -- event ordering and spacing (the old screen.current bug class) -------------
 
 
 def test_prose_then_tool_keeps_order() -> None:

@@ -24,6 +24,11 @@ across a wrap point never picks up a spurious newline.
 
 Styling is the caller's business: the pipeline (`tui.Repl`) hands over lines
 that are already styled, and this widget only adds the selection on top.
+
+Contents: `Log`, whose methods fall into writing (`write`, `clear`), wrapping
+(`_split`, `_wrap_rows`, `_rebuild_rows`, and the resize/size bookkeeping),
+selection (`get_selection`, `selection_updated`), and rendering
+(`render_line`, the offset-tagged strip cache).
 """
 
 from __future__ import annotations
@@ -89,8 +94,6 @@ class Log(ScrollView, can_focus=True):
         self._width = 0
         """The widest logical line: the virtual width when `wrap` is off."""
 
-    # -- writes ---------------------------------------------------------------
-
     def write(self, content: Text | str) -> "Log":
         """Append one line (or a multi-line renderable) to the log.
 
@@ -138,8 +141,6 @@ class Log(ScrollView, can_focus=True):
         self.refresh()
         return self
 
-    # -- wrapping --------------------------------------------------------------
-
     def _view_width(self) -> int:
         """The width rows wrap at: the content region, once laid out."""
         if not self.is_mounted:
@@ -186,8 +187,6 @@ class Log(ScrollView, can_focus=True):
             self.virtual_size = Size(self._view_width() or self.size.width, len(self._rows))
         self.refresh()
 
-    # -- selection ------------------------------------------------------------
-
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
         """The text under `selection` (what copying picks up).
 
@@ -220,8 +219,6 @@ class Log(ScrollView, can_focus=True):
         """
         self._line_cache.clear()
         self.refresh()
-
-    # -- rendering ------------------------------------------------------------
 
     def render_line(self, y: int) -> Strip:
         """Render one visible line, offset-tagged so selection finds text."""

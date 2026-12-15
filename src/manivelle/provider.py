@@ -1,5 +1,10 @@
 """Model providers. Ships one: OpenAI-compatible chat completions with SSE
 streaming. Implement the `Provider` protocol to add your own.
+
+Contents: `ProviderError`, the `Provider` protocol (one `stream` method),
+`OpenAIProvider` (works against OpenAI, OpenRouter, vLLM, ollama, ...), and
+`_parse_chunk`, which turns one SSE chunk into zero or more `Delta`s — text,
+reasoning, tool-call fragments, and usage.
 """
 
 from __future__ import annotations

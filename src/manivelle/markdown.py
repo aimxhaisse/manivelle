@@ -9,6 +9,11 @@ Supported: fenced code (syntax highlighted), headings, bold/italic/strike,
 inline code, links, lists (bulleted, ordered, checkboxes), blockquotes,
 horizontal rules, and pipe tables (buffered until the table block ends, then
 rendered column-aligned).
+
+Contents: `render_inline` for one line's inline syntax, `highlight_code` for
+a code-block line (a small regex tokenizer, not a real parser), and `Markdown`
+itself, which tracks the block state that spans chunks (open fence, buffered
+table, the unterminated partial line).
 """
 
 from __future__ import annotations
@@ -16,8 +21,6 @@ from __future__ import annotations
 import re
 
 from .ansi import ACCENT, BOLD, BRAND, DIM, RESET, UNDERLINE, _width
-
-# ------------------------------------------------------------- inline syntax
 
 _INLINE_RE = re.compile(
     r"`(?P<code>[^`\n]+)`"  # `code`
@@ -50,9 +53,6 @@ def render_inline(text: str) -> str:
 
     return _INLINE_RE.sub(repl, text)
 
-
-# ------------------------------------------------------------ code highlighting
-
 _TOKEN_RE = re.compile(
     r"(?P<comment>\#.*$)"
     r"|(?P<string>(?:[fbrn]{0,2})?(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'))"
@@ -83,8 +83,6 @@ def highlight_code(line: str) -> str:
 
     return _TOKEN_RE.sub(repl, line)
 
-
-# ------------------------------------------------------------- block rendering
 
 _HEADING_STYLES = {1: f"{BOLD}{BRAND}", 2: BOLD, 3: f"{BOLD}{ACCENT}"}
 _FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})\s*(?P<lang>\S*)\s*$")
@@ -169,8 +167,6 @@ class Markdown:
         self._fence = None
         return self._paint(out)
 
-    # -- one complete line ----------------------------------------------------
-
     def _line(self, line: str) -> list[str]:
         if self._fence is not None:
             if _FENCE_RE.match(line.strip()):  # closing fence
@@ -209,8 +205,6 @@ class Markdown:
         else:
             bullet = f"{ACCENT}•{RESET}"
         return f"{indent}{bullet} {render_inline(text)}"
-
-    # -- tables ---------------------------------------------------------------
 
     def _end_table(self) -> list[str]:
         rows, self._table = self._table, []

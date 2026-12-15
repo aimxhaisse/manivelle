@@ -5,6 +5,13 @@ Loop per user message:
   2. request a streamed assistant response (system prompt + branch + tools)
   3. record it; if it contains tool calls, run each and record results
   4. repeat while tool calls exist, otherwise the turn is done
+
+Contents: `Agent` (the loop above, plus tool registration and the two plugin
+hooks — `tool_call`, which may veto or replace a call, and `tool_result`),
+`Stats` (token and throughput accounting, measured over model-request time
+only), the context-window compaction that summarizes old history in place,
+and `DEFAULT_SYSTEM`, extended at startup with any `PI.md`/`AGENT.md` found
+in the working directory.
 """
 
 from __future__ import annotations
@@ -133,8 +140,6 @@ class Agent:
         for tool in tools if tools is not None else DEFAULT_TOOLS:
             self.register_tool(tool)
 
-    # -- plugin surface ------------------------------------------------------
-
     def register_tool(self, tool: Tool[Any]) -> None:
         self.tools[tool.name] = tool
 
@@ -159,8 +164,6 @@ class Agent:
             if replacement is not None:
                 return replacement
         return None
-
-    # -- the loop ------------------------------------------------------------
 
     async def chat(self, text: str) -> AsyncIterator[Event]:
         self.session.append({"role": "user", "content": text})
@@ -204,8 +207,6 @@ class Agent:
                 result = await self._run_tool(call)
                 yield ToolFinished(call, result)
                 self.session.append({"role": "tool", "tool_call_id": call.id, "content": result})
-
-    # -- request/response helpers ---------------------------------------------
 
     def _tool_specs(self) -> list[dict[str, Any]]:
         return [tool.spec() for tool in self.tools.values()]
@@ -269,8 +270,6 @@ class Agent:
             "reasoning": reasoning or None,  # logged for the transcript, never sent back
         }
 
-    # -- compaction -----------------------------------------------------------
-
     async def _maybe_compact(self) -> str | None:
         """Summarize old history when the context grows past compact_at * window."""
         if not self.context_window or self.stats.context_tokens < self.context_window * self.compact_at:
@@ -311,8 +310,6 @@ class Agent:
         for handler in self._hooks["tool_result"]:
             await handler(call, result)
         return result
-
-    # -- context -------------------------------------------------------------
 
     def _build_system(self, base: str) -> str:
         parts = [base]

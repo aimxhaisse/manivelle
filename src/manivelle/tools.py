@@ -4,7 +4,11 @@ A tool is a class subclassing `Tool[ArgsModel]` where `ArgsModel` is a
 pydantic model. The JSON schema sent to the model is generated from it, and
 arguments are validated before `run()` sees them.
 
-Built-ins mirror pi's defaults: bash, read, write, edit.
+Contents: `ToolContext` (the cwd and path resolution a tool gets besides its
+arguments), the `Tool` base class (spec generation, validation, `run`), and
+the built-ins that mirror pi's defaults — `Bash`, `Read`, `Write`, `Edit` —
+collected in `DEFAULT_TOOLS`. Tool output is capped at `MAX_OUTPUT` characters
+before it goes back to the model.
 """
 
 from __future__ import annotations
@@ -72,9 +76,6 @@ def _truncate(text: str) -> str:
     if len(text) <= MAX_OUTPUT:
         return text
     return text[:MAX_OUTPUT] + f"\n... [truncated, {len(text)} chars total]"
-
-
-# ---------------------------------------------------------------- built-ins
 
 
 class BashArgs(BaseModel):

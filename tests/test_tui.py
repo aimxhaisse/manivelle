@@ -19,9 +19,6 @@ from manivelle.tools import Tool, ToolContext
 from manivelle.types import Delta, ToolCallDelta
 
 
-# ------------------------------------------------------------- prompt history
-
-
 def test_history_prev_and_next_cycle() -> None:
     h = PromptHistory()
     h.add("first")
@@ -40,9 +37,6 @@ def test_history_ignores_empty_and_repeats() -> None:
     h.add("same")
     h.add("same")
     assert h.entries == ["same"]
-
-
-# ------------------------------------------------------------- app shell tests
 
 
 class FakeProvider:
@@ -173,8 +167,6 @@ def test_ctrl_c_interrupts_and_repairs_session() -> None:
 
     asyncio.run(scenario())
 
-# ------------------------------------------------------------------- the MOTD
-
 
 def test_motd_shows_art_and_the_run_facts() -> None:
     """The startup block carries the wordmark, the tagline, and the session."""
@@ -240,9 +232,6 @@ def test_motd_survives_a_cramped_terminal() -> None:
                 assert agent.session.path.name in motd
 
     asyncio.run(scenario())
-
-
-# ------------------------------------------------------- scroll & prompt box
 
 
 def _wheel(log: Log, kind: str, times: int = 1) -> None:
@@ -484,9 +473,6 @@ def test_the_intro_plays_once_then_the_clock_stops() -> None:
                 assert f"{banner.RESET}{banner.DIM} {banner.RESET}" not in app._motd()
 
     asyncio.run(scenario())
-
-
-# ------------------------------------------------------------- select & copy
 
 
 def test_drag_select_then_ctrl_c_copies() -> None:
