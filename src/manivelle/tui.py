@@ -20,8 +20,9 @@ Contents, in the order a turn meets them:
   - event styling (`format_tool_call`, `format_tool_result`,
     `format_thoughts`, `format_block_header`) and `Screen`, the bounded
     buffer of finished lines, with `render_event` filling it;
-  - `run_command` (the /commands), `PromptHistory`, and `Repl`, the
-    widget-free event pipeline;
+  - `run_command` (the /commands, including `/resume`), `PromptHistory`,
+    `replay_session` (an old session's log rendered back into the transcript),
+    and `Repl`, the widget-free event pipeline;
   - the widgets: `PromptArea` (the editor box) and `ManivelleApp`, which
     wires it all together (MOTD, widget sync, input, turns).
 """
@@ -52,6 +53,7 @@ from textual.worker import Worker
 from . import banner
 from .agent import Agent
 from .selectable_log import Log
+from .session import Session, SessionError, latest_session, list_sessions
 from .ansi import (
     ACCENT,
     ANSI_RE,
@@ -85,6 +87,7 @@ HELP = """/help    show this help
 /stats   token and throughput stats for this session
 /nocache hide the cached-token share in the status bar
 /new     start a fresh session
+/resume [id]   pick up a stored session (default: the latest)
 /exit    quit (also Ctrl-D)"""
 
 HINT = "enter send · ctrl+j newline · up/down history · ctrl+c interrupt/copy/clear · ctrl+d quit"
@@ -132,10 +135,7 @@ class Spinner:
 
 def repair_interrupted(agent: Agent) -> None:
     """Keep the session valid after an interrupt: answer any dangling tool calls."""
-    last = agent.session.entries[-1].message if agent.session.entries else None
-    if last and last.get("role") == "assistant" and last.get("tool_calls"):
-        for tc in last["tool_calls"]:
-            agent.session.append({"role": "tool", "tool_call_id": tc["id"], "content": "Interrupted by user."})
+    agent.session.repair()
 
 
 def _fmt_tokens(n: int) -> str:
@@ -208,12 +208,52 @@ def status_pieces(agent: Agent, *, cache: bool = True) -> list[str]:
         f"{OK}↓{RESET} {_fmt_tokens(s.completion_tokens)} recv",
         *rate_stats(agent),
         ctx_meter(agent),
-        f"turn {s.turns}",
+        f"{s.turns} turns",  # the whole conversation, not just this run's part
         f"{s.tool_calls} tools",
     ]
     if s.elapsed:
         pieces.append(_fmt_seconds(s.elapsed))
     return pieces
+
+
+def resume_latest(agent: Agent) -> Session:
+    """Switch to the most recently written session (the `/resume` default)."""
+    session = latest_session(agent.cwd / ".manivelle" / "sessions")
+    if session is None:
+        raise SessionError("no sessions to resume")
+    return agent.adopt_session(session)
+
+
+def session_detail(agent: Agent) -> list[str]:
+    """The session block of `/stats`: document, history, and what it's about."""
+    session = agent.session
+    return [
+        f"  {DIM}session{RESET} {ACCENT}{session.id[:12]}{RESET} {DIM}created {session.created}{RESET}",
+        f"  {DIM}file   {RESET}{session.path}",
+        f"  {DIM}log    {RESET}{len(session.entries)} entries, {agent.stats.turns} turns",
+        f"  {DIM}about  {RESET}{session.title()}",
+    ]
+
+
+def print_sessions(directory: Path) -> None:
+    """`manivelle --list`: stored sessions, most recent first, one line each."""
+    infos = list_sessions(directory)
+    if not infos:
+        print(f"{DIM}no sessions in {directory}{RESET}")
+        return
+    for info in infos:
+        print(
+            " ".join(
+                [
+                    f"{ACCENT}{info.id[:12]}{RESET}",
+                    f"{DIM}{info.when()}{RESET}",
+                    f"{info.model or '?'}",
+                    f"{DIM}{info.entries} entries · {info.turns} turns · {_fmt_tokens(info.prompt_tokens)} in{RESET}",
+                    info.title,
+                ]
+            )
+        )
+
 
 RESULT_PREVIEW_LINES = 6  # tool-output lines shown before the "… more" marker
 
@@ -313,6 +353,10 @@ class Screen:
         if self.lines and self.lines[-1] != "":
             self.add("")
 
+    def clear(self) -> None:
+        """Empty the buffer (the transcript is about to be rebuilt from scratch)."""
+        self.lines.clear()
+
 
 def render_event(screen: Screen, markdown: Markdown, event: object, cols: int) -> None:
     """Turn one agent event into transcript lines.
@@ -350,8 +394,67 @@ def render_event(screen: Screen, markdown: Markdown, event: object, cols: int) -
         screen.add(f"  {ERR}✗ {event.message}{RESET}")
 
 
-def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
-    """Run a /command. Returns False when the REPL should exit."""
+def echo_user(content: object, screen: Screen) -> None:
+    """An instruction as transcript lines: the ❯ line, continuation lines dim."""
+    lines = str(content or "").splitlines() or [""]
+    screen.blank_before()
+    screen.add(f"{BOLD}{PROMPT}❯{RESET} {BOLD}{lines[0]}{RESET}")
+    for line in lines[1:]:
+        screen.add(f"{DIM}  {line}{RESET}")
+    screen.add("")  # breathing room between the instruction and the reply
+
+
+def replay_session(session: Session, screen: Screen, markdown: Markdown, cols: int = PREVIEW_COLS) -> None:
+    """Rebuild the transcript of a stored session into `screen`.
+
+    Used when a run picks up an old session. The log holds everything that was
+    said and done, so rendering it through the same formatters the live
+    pipeline uses — markdown renderer, ⚙ tool headers, 💭 thought blocks — makes
+    the restored conversation look like the one that happened.
+    """
+    for entry in session.entries:
+        message = entry.message
+        role = message.get("role")
+        if role == "user":
+            echo_user(message.get("content"), screen)
+            continue
+        if role == "summary":
+            screen.blank_before()
+            summary = str(message.get("content") or "")
+            screen.add(f"  {WARN}…{RESET} {DIM}context compacted ({len(summary)}-char summary){RESET}")
+            continue
+        if role == "tool":
+            # Tool results follow their call, which renders the header itself.
+            screen.extend(format_tool_result(str(message.get("content") or ""), cols))
+            screen.add("")
+            continue
+        if role != "assistant":
+            continue
+        if reasoning := message.get("reasoning"):
+            screen.blank_before()
+            screen.extend(format_thoughts(str(reasoning), cols))
+            screen.add("")
+        if message.get("tool_calls"):
+            for call in message["tool_calls"]:
+                screen.blank_before()
+                screen.extend(format_tool_call(ToolCall(**call)))
+            continue
+        if content := message.get("content"):
+            screen.blank_before()
+            screen.extend(markdown.feed(str(content)))
+
+
+def run_command(
+    agent: Agent,
+    add: Callable[[str], None],
+    text: str,
+    replay: Callable[[], None] | None = None,
+) -> bool:
+    """Run a /command. Returns False when the REPL should exit.
+
+    `replay` (when the caller has a transcript to fill) redraws it from the
+    session's log, so `/resume` can show the conversation it just picked up.
+    """
     command = text.partition(" ")[0]
     if command in ("/exit", "/quit"):
         return False
@@ -367,11 +470,23 @@ def run_command(agent: Agent, add: Callable[[str], None], text: str) -> bool:
         add(f"  {DIM}cached-token share {state}{RESET}")
     elif command == "/stats":
         add(f"  {DIM}session stats{RESET}")
+        for line in session_detail(agent):
+            add(line)
         for line in stats_line(agent, cache=True).split(" · "):
             add(f"  {DIM}·{RESET} {line}")
     elif command == "/new":
         agent.new_session()
-        add(f"{DIM}new session: {agent.session.path}{RESET}")
+        add(f"{DIM}new session {ACCENT}{agent.session.id[:12]}{RESET}{DIM}: {agent.session.path}{RESET}")
+    elif command.startswith("/resume"):
+        needle = text.partition(" ")[2].strip()
+        try:
+            session = agent.resume(needle) if needle else resume_latest(agent)
+        except (SessionError, OSError) as exc:
+            add(f"  {ERR}{exc}{RESET}")
+        else:
+            if replay is not None:
+                replay()  # the restored conversation first ...
+            add(f"{DIM}resumed {ACCENT}{session.id[:12]}{RESET}{DIM}: {session.title()} ({len(session.entries)} entries){RESET}")
     else:
         add(f"unknown command {command}; try /help")
     return True
@@ -448,12 +563,7 @@ class Repl:
 
     def add_user(self, text: str) -> None:
         """Echo the submitted instruction into the transcript."""
-        self.screen.blank_before()
-        lines = text.splitlines()
-        self.screen.add(f"{BOLD}{PROMPT}❯{RESET} {BOLD}{lines[0]}{RESET}")
-        for line in lines[1:]:
-            self.screen.add(f"{DIM}  {line}{RESET}")
-        self.screen.add("")  # breathing room between the instruction and the reply
+        echo_user(text, self.screen)
 
     def handle_event(self, event: object) -> None:
         self._process(event)
@@ -551,6 +661,16 @@ class Repl:
         self.screen.blank_before()
         self.screen.extend(format_thoughts(text, PREVIEW_COLS))
         self.screen.add("")  # breathing room before the answer/tool block
+
+    def replay_session(self) -> None:
+        """Rebuild the transcript from the session's log (see `replay_session`).
+
+        The log *is* the conversation, so the transcript is cleared first:
+        resuming mid-session replaces what is on screen instead of repeating it.
+        """
+        self.screen.clear()
+        replay_session(self.agent.session, self.screen, self.markdown)
+        self.screen.add("")  # the restored log ends where you now type
 
     async def run_turn(self, text: str) -> None:
         """Drive one agent turn through the pipeline."""
@@ -709,6 +829,8 @@ class ManivelleApp(App[None]):
 
     async def on_mount(self) -> None:
         self.repl.on_update = self._sync
+        if self.agent.session.entries:
+            self.repl.replay_session()  # a continued session starts with its own history
         self._sync()
         self._refresh_bar()
         self.query_one("#input", PromptArea).focus()
@@ -809,6 +931,8 @@ class ManivelleApp(App[None]):
         except NoMatches:
             return  # the timer fired during app teardown
         title = f"{BOLD}{BRAND}◆ manivelle{RESET}{DIM} · {self.agent.provider.model}{RESET}"
+        # Which conversation this is — and the id `--resume`/`/resume` wants.
+        title += f"{DIM} · {RESET}{ACCENT}{self.agent.session.id[:12]}{RESET}"
         if self.branch:
             title += f"{DIM} · {RESET}{ACCENT}{self.branch}{RESET}"
         right = ""
@@ -828,7 +952,7 @@ class ManivelleApp(App[None]):
         area.text = ""
         self.repl.add_user(text)
         if text.startswith("/"):
-            if not run_command(self.agent, self.repl.screen.add, text):
+            if not run_command(self.agent, self.repl.screen.add, text, self.repl.replay_session):
                 self.exit()
         else:
             self._start_turn(text)

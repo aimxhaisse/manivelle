@@ -3,7 +3,7 @@
 A very minimal, extensible coding agent harness in Python — named after the
 **crank handle** that drives a machine: you turn it, the mechanism works.
 
-It's a clone of [pi](https://github.com/earendil-works/pi) in ~2.2k lines.
+It's a clone of [pi](https://github.com/earendil-works/pi) in ~2.4k lines.
 Adapt it to your workflow, not the other way around. Everything is typed
 (`pydantic` tool arguments, `Protocol` providers), modern Python 3.12+, and
 the whole thing is three dependencies: `httpx`, `pydantic`, and `textual`
@@ -12,7 +12,7 @@ the whole thing is three dependencies: `httpx`, `pydantic`, and `textual`
 ```
 src/manivelle/
   types.py      ToolCall, streaming Deltas, agent Events, ToolBlocked
-  session.py    JSONL session log (append-only, summary-aware)
+  session.py    session documents: the log, the accounting, restore & list
   provider.py   Provider protocol + OpenAI-compatible streaming client
   tools.py      Tool[ArgsModel] base + built-ins: bash, read, write, edit
   agent.py      the agent loop + plugin hook surface
@@ -65,8 +65,34 @@ to the system prompt automatically.
 ## The agent loop
 
 One user message → streamed assistant response → tool calls executed and
-recorded → repeat until the model stops calling tools. Sessions are JSONL
-files under `.manivelle/sessions/`; `--continue` resumes the latest one.
+recorded → repeat until the model stops calling tools.
+
+## Sessions
+
+Every conversation is one JSON document under `.manivelle/sessions/`, holding
+everything needed to pick it up later: the metadata (id, creation time, model,
+base URL, working directory), the token accounting of the run, and the log of
+entries — each message with an id and a timestamp. The file is rewritten
+atomically (temp file + rename) on every write, so a session is always one
+complete document; a crash can't leave a half-written entry.
+
+```bash
+manivelle --list                    # stored sessions, most recent first
+manivelle --continue                # the most recent one
+manivelle --resume 3fd7027b3b42     # a specific one (id prefix or path)
+manivelle --session path/to/file.json
+```
+
+Resuming restores the whole conversation: the model sees the earlier messages,
+the accounting continues where it left off, and the transcript is replayed —
+prose, thoughts, and tool output — so a resumed session opens with its own
+history instead of a blank screen. `/resume [id]` does the same inside a running
+session (it replaces what's on screen, so nothing is duplicated), and `/stats`
+shows which document you're in.
+
+Older sessions live on as `.jsonl` logs; they're read as-is and upgraded to the
+document format on the first write. Reasoning is stored for the transcript but
+never sent back to the model.
 
 The REPL shows a loading spinner while waiting, and a stats line after each
 turn: tokens sent/received, throughput (tok/s of the last request and the
@@ -85,7 +111,7 @@ Token usage comes from the provider (`stream_options: include_usage`), with a
 chars/4 estimate as fallback. When the last prompt reaches
 `compact_at × context_window` tokens, manivelle asks the model to summarize
 the older part of the conversation, appends it as a `summary` entry to the
-session (the tree keeps all original entries), and subsequent requests use
+session (the log keeps all original entries), and subsequent requests use
 `[summary, …last compact_keep messages]` as context — the same idea as pi's
 compaction, stripped to the minimum. `context_window = 0` disables it.
 
@@ -203,7 +229,7 @@ the turn ends); `ctrl+c` interrupts and repairs the session (dangling tool
 calls get an "interrupted" result). Multi-line pastes arrive via bracketed
 paste and land in the prompt intact.
 
-REPL commands: `/help`, `/tools`, `/stats`, `/nocache`, `/new` (fresh session + fresh stats), `/exit`.
+REPL commands: `/help`, `/tools`, `/stats`, `/nocache`, `/new` (fresh session + fresh stats), `/resume [id]` (pick up a stored session), `/exit`.
 
 ### The MOTD
 

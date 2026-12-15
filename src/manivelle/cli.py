@@ -3,7 +3,10 @@ and the line-mode REPL (the full-screen TUI lives in tui.py).
 
 Contents: `build_parser` and `make_agent` (flags, config file, env vars, and
 plugin discovery combined into a ready `Agent` — precedence is CLI flag >
-env var > config file > default), `run_prompt` for one-shot print mode
+env var > config file > default), `resolve_session`/`sessions_dir` for which
+conversation a run picks up (`--session`, `--resume`, `--continue`, or new),
+`print_session_log` for echoing a restored session in line mode, `run_prompt`
+for one-shot print mode
 (raw markdown on stdout so pipes stay clean, notices on stderr), and
 `line_repl`/`print_event` for the fallback REPL used when stdout is piped.
 `main` is the console-script entry point.
@@ -26,13 +29,17 @@ from .ansi import DIM, PROMPT, RED, RESET, BOLD, THOUGHT
 from .markdown import Markdown
 from .plugins import discover, load_plugin
 from .provider import OpenAIProvider, ProviderError
-from .session import Session
+from .session import Session, SessionError, latest_session
 from .tui import (
     HELP,
+    Screen,
     Spinner,
     format_tool_call,
     format_tool_result,
     fullscreen_repl,
+    print_sessions,
+    replay_session,
+    resume_latest,
     run_command,
     stats_line,
 )
@@ -52,8 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="OpenAI-compatible endpoint")
     parser.add_argument("--config", type=Path, help="config file (default: ~/.config/manivelle/config.toml)")
     parser.add_argument("-e", "--extension", action="append", default=[], metavar="FILE", help="load a plugin .py file")
-    parser.add_argument("--session", type=Path, metavar="JSONL", help="open (or create) a session file")
+    parser.add_argument(
+        "--session", type=Path, metavar="FILE", help="continue a session file (.json, or an older .jsonl log)"
+    )
     parser.add_argument("--continue", action="store_true", dest="continue_", help="continue the most recent session")
+    parser.add_argument("--resume", metavar="ID", help="resume a stored session by id prefix (see --list)")
+    parser.add_argument("--list", action="store_true", dest="list_sessions", help="list stored sessions and exit")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="override the system prompt")
     return parser
 
@@ -88,28 +99,42 @@ def resolve_provider(args: argparse.Namespace, cfg: dict[str, Any]) -> OpenAIPro
     return OpenAIProvider(model=model, api_key=api_key, base_url=base_url)
 
 
-def resolve_session(args: argparse.Namespace) -> Session:
+def sessions_dir() -> Path:
+    """Where this project keeps its session documents."""
+    return Path.cwd() / ".manivelle" / "sessions"
+
+
+def resolve_session(args: argparse.Namespace, agent: Agent) -> Session:
+    """Which session the run picks up: `--session` > `--resume` > `--continue` > new.
+
+    The agent exists already, because the model identity is what gets stamped
+    into the document; `--resume` swaps the session it carries for the stored
+    one and picks up its accounting (see `Agent.resume`).
+    """
+    directory = sessions_dir()
+    if args.resume:
+        return agent.resume(args.resume)
     if args.session:
-        return Session.open(args.session)
-    directory = Path.cwd() / ".manivelle" / "sessions"
+        return agent.adopt_session(Session.open(args.session))
     if args.continue_:
-        latest = max(directory.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None)
+        latest = latest_session(directory)
         if latest is None:
-            sys.exit("manivelle: --continue but no sessions found in .manivelle/sessions")
-        return Session.open(latest)
-    return Session.create(directory)
+            sys.exit(f"manivelle: --continue but no sessions found in {directory}")
+        return agent.adopt_session(latest)
+    return agent.adopt_session(Session.create(directory))
 
 
 def make_agent(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> Agent:
     cfg = load_config(args.config) if cfg is None else cfg
     agent = Agent(
         resolve_provider(args, cfg),
-        session=resolve_session(args),
+        session=Session.create(sessions_dir()),  # replaced below unless this run continues one
         system=args.system,
         context_window=cfg.get("context_window", 400_000),
         compact_at=cfg.get("compact_at", 0.85),
         compact_keep=cfg.get("compact_keep", 6),
     )
+    resolve_session(args, agent)
     for extension in args.extension:
         load_plugin(agent, extension)
     discover(agent, Path.cwd())
@@ -154,9 +179,35 @@ def print_event(event: object, markdown: Markdown) -> None:
         print(f"{RED}error: {event.message}{RESET}", file=sys.stderr)
 
 
+def print_session_log(agent: Agent) -> None:
+    """Echo a session's log: the lines the TUI's transcript would hold.
+
+    The line mode has no transcript widget, so the replayed lines go straight
+    to stdout — a resumed conversation still starts with its own history.
+    """
+    screen, markdown = Screen(), Markdown()
+    replay_session(agent.session, screen, markdown)
+    for line in screen.lines:
+        print(line)
+    print()
+
+
+def resume_session(agent: Agent, needle: str) -> None:
+    """Switch to a stored session from the line REPL and show what came with it."""
+    try:
+        session = agent.resume(needle) if needle else resume_latest(agent)
+    except (SessionError, OSError) as exc:
+        print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
+        return
+    print_session_log(agent)  # the conversation first, the notice below it (as in the TUI)
+    print(f"{DIM}resumed {session.id[:12]}: {session.title()} ({len(session.entries)} entries){RESET}")
+
+
 async def line_repl(agent: Agent) -> None:
     print(f"{BOLD}manivelle{RESET} {DIM}model={agent.provider.model} base={agent.provider.base_url} cwd={agent.cwd}{RESET}")
-    print(f"{DIM}session: {agent.session.path}{RESET}")
+    print(f"{DIM}session: {agent.session.id[:12]} · {agent.session.path}{RESET}")
+    if agent.session.entries:
+        print_session_log(agent)  # a restored session shows what it already holds
     print(f"{DIM}{HELP}{RESET}")
     import readline  # noqa: F401  # native arrow-key prompt history in input()
 
@@ -169,6 +220,12 @@ async def line_repl(agent: Agent) -> None:
         if not text:
             continue
         if text.startswith("/"):
+            command = text.partition(" ")[0]
+            if command in ("/exit", "/quit"):
+                return
+            if command == "/resume":  # the one command that shows a conversation
+                resume_session(agent, text.partition(" ")[2].strip())
+                continue
             if not run_command(agent, print, text):
                 return
             continue
@@ -202,6 +259,9 @@ async def repl(agent: Agent) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.list_sessions:
+        print_sessions(sessions_dir())
+        return
     cfg = load_config(args.config)
     agent = make_agent(args, cfg)
     try:
