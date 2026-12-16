@@ -301,14 +301,27 @@ class Agent:
         }
 
     async def _maybe_compact(self) -> str | None:
-        """Summarize old history when the context grows past compact_at * window."""
+        """Summarize old history when the context grows past compact_at * window.
+
+        The window is the live view (`session.messages()`, which collapses
+        everything before the newest summary), so the cut is measured against
+        what the model would actually be sent. Nothing is summarized twice: the
+        existing summary is carried into the new one rather than re-fed as if it
+        were more conversation.
+        """
         if not self.context_window or self.stats.context_tokens < self.context_window * self.compact_at:
             return None
         messages = self.session.messages()
         if len(messages) <= self.compact_keep:
             return None
         old = messages[: -self.compact_keep]
-        transcript = "\n".join(f"{m['role']}: {m.get('content') or ''}" for m in old)
+        # `messages()` leads with the newest summary. Label it, so the model
+        # reads it as prior context rather than as conversation to summarize
+        # again — otherwise every compaction re-summarizes the last summary.
+        lines = [f"{m['role']}: {m.get('content') or ''}" for m in old]
+        if old and lines and old[0].get("role") == "user" and self.session.summary():
+            lines[0] = f"[Already summarized] {lines[0].partition(': ')[2]}"
+        transcript = "\n".join(lines)
         summary = ""
         async for delta in self.provider.stream(
             [
@@ -320,10 +333,13 @@ class Agent:
             if delta.usage is not None:
                 self._record_usage(delta.usage)
             summary += delta.text
-        self.session.append({"role": "summary", "content": summary.strip()})
+        summary = summary.strip()
+        if not summary:  # an empty summary would replace real history with nothing
+            return None
+        self.session.append({"role": "summary", "content": summary})
         self.stats.context_tokens = 0  # re-measured on the next request
         self.remember()
-        return summary.strip()
+        return summary
 
     async def _run_tool(self, call: ToolCall) -> str:
         if replacement := await self._emit_tool_call(call):

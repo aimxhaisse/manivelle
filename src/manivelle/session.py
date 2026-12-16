@@ -164,17 +164,20 @@ class Session:
         """Model-compatible messages.
 
         A `summary` entry (inserted by compaction) replaces everything older
-        than it: the context becomes [summary, ...messages after it].
-        Transcript-only fields (reasoning) never go back to the model.
+        than it: the context becomes [summary, ...messages after it]. Results
+        whose call fell on the far side of that cut are dropped with it, since
+        the provider would reject them — see `_safe_cut`. Transcript-only fields
+        (reasoning) never go back to the model.
         """
         messages = [provider_message(entry.message) for entry in self.entries]
         last_summary = max((i for i, m in enumerate(messages) if m.get("role") == "summary"), default=-1)
         if last_summary == -1:
             return messages
         summary = messages[last_summary]
+        kept = messages[last_summary + 1 :]
         return [
             {"role": "user", "content": f"[Summary of the earlier conversation]\n{summary['content']}"},
-            *messages[last_summary + 1 :],
+            *kept[_safe_cut(kept, 0) :],
         ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -189,6 +192,18 @@ class Session:
             "stats": self.stats,
             "entries": [{"id": e.id, "ts": e.ts, "message": e.message} for e in self.entries],
         }
+
+    def summary(self) -> str:
+        """The newest `summary` entry's text, or "" when there is none.
+
+        Compaction carries this forward so the next summary builds on the last
+        one instead of re-summarizing it as though it were fresh conversation.
+        """
+        for entry in reversed(self.entries):
+            message = entry.message
+            if message.get("role") == "summary" and message.get("content"):
+                return str(message["content"])
+        return ""
 
     def last_user_message(self) -> str:
         """The most recent user message (what a restored session was about)."""
@@ -215,6 +230,37 @@ def one_line(text: str, width: int = PREVIEW_CHARS) -> str:
 def provider_message(message: dict[str, Any]) -> dict[str, Any]:
     """A stored message as the provider should see it: no transcript-only fields."""
     return {key: value for key, value in message.items() if key != "reasoning"}
+
+
+def _safe_cut(messages: list[dict[str, Any]], start: int) -> int:
+    """`start`, moved past anything the cut would leave malformed.
+
+    A provider only accepts a `tool` result that answers a call the model made
+    just before it, and an assistant `tool_calls` only when every listed call has
+    its result. Compaction picks its boundary by message count and cannot see
+    that, so a boundary landing on an unanswered result — its call was summarized
+    away — moves past that result. Anything else is already valid.
+    """
+    index = start
+    while index < len(messages) and _orphan_result(messages, index):
+        index += 1
+    return index
+
+
+def _orphan_result(messages: list[dict[str, Any]], index: int) -> bool:
+    """Whether `index` is a tool result whose call is not among the kept messages.
+
+    `messages` here is the window the model would be sent, so a call the summary
+    swallowed is simply absent — which is exactly the case that would be rejected.
+    """
+    message = messages[index]
+    if message.get("role") != "tool":
+        return False
+    return not any(
+        call.get("id") == message.get("tool_call_id")
+        for earlier in messages[:index]
+        for call in earlier.get("tool_calls") or []
+    )
 
 
 def _from_mtime(path: Path) -> str:

@@ -14,8 +14,11 @@ before it goes back to the model.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import signal
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Generic, TypeVar
 
@@ -78,6 +81,26 @@ def _truncate(text: str) -> str:
     return text[:MAX_OUTPUT] + f"\n... [truncated, {len(text)} chars total]"
 
 
+async def _kill_group(process: asyncio.subprocess.Process) -> None:
+    """Kill a timed-out command and everything it spawned, then reap it.
+
+    `process.kill()` alone only signals the shell, so a child the command
+    backgrounded outlives us. `start_new_session` put the shell at the head of
+    its own process group, so that group — numbered by the shell's pid, which
+    stays valid even once the shell has exited — is what gets signalled.
+    """
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:  # Windows has no process groups: the shell is all we can signal
+            process.kill()
+    except (ProcessLookupError, OSError):
+        pass  # already gone: nothing to signal
+    with suppress(TimeoutError):
+        # communicate() closes the pipes; without it the readers can outlive us.
+        await asyncio.wait_for(process.communicate(), timeout=5)
+
+
 class BashArgs(BaseModel):
     command: str = Field(description="Shell command to execute.")
     timeout: int = Field(default=120, description="Timeout in seconds.")
@@ -94,13 +117,14 @@ class Bash(Tool[BashArgs]):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=ctx.cwd,
+                start_new_session=True,  # its own process group, so the timeout can kill it all
             )
         except OSError as exc:
             return f"Error: {exc}"
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=args.timeout)
         except TimeoutError:
-            process.kill()
+            await _kill_group(process)
             return f"Error: command timed out after {args.timeout}s"
         output = stdout.decode(errors="replace")
         if process.returncode:
@@ -165,13 +189,23 @@ class Edit(Tool[EditArgs]):
         path = ctx.resolve(args.path)
         if not path.is_file():
             return f"Error: not a file: {path}"
-        text = path.read_text(errors="replace")
+        try:
+            # Decoding strictly, so a non-text file is reported instead of being
+            # rewritten with U+FFFD in place of every byte we could not read.
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            return f"Error: not UTF-8 text, refusing to edit: {path} ({exc.reason} at byte {exc.start})"
+        except OSError as exc:
+            return f"Error: {exc}"
         count = text.count(args.old_text)
         if count == 0:
             return "Error: old_text not found in file."
         if count > 1:
             return f"Error: old_text appears {count} times; make it unique."
-        path.write_text(text.replace(args.old_text, args.new_text, 1))
+        try:
+            path.write_text(text.replace(args.old_text, args.new_text, 1), encoding="utf-8")
+        except OSError as exc:
+            return f"Error: {exc}"
         return f"Edited {path}"
 
 

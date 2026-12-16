@@ -114,6 +114,46 @@ def test_a_summary_entry_replaces_the_older_history(tmp_path: Path) -> None:
     assert "the gist" in session.messages()[0]["content"]
 
 
+def test_a_summary_never_splits_a_tool_group(tmp_path: Path) -> None:
+    """A cut inside a tool-call group would send the model a malformed request."""
+    session = make(
+        tmp_path,
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "name": "bash", "arguments": "{}"}, {"id": "c2", "name": "bash", "arguments": "{}"}]},
+        {"role": "summary", "content": "the gist"},  # compaction landed mid-group
+        {"role": "tool", "tool_call_id": "c1", "content": "first"},
+        {"role": "assistant", "content": "two"},
+    )
+    roles = [m["role"] for m in session.messages()]
+    assert roles == ["user", "assistant"]  # the half-finished group went with the summarized part
+    assert "tool" not in roles  # no result whose call was summarized away
+
+
+def test_a_summary_keeps_an_intact_tool_group(tmp_path: Path) -> None:
+    session = make(
+        tmp_path,
+        {"role": "user", "content": "one"},
+        {"role": "summary", "content": "the gist"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "name": "bash", "arguments": "{}"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "out"},
+        {"role": "assistant", "content": "two"},
+    )
+    messages = session.messages()
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert messages[1]["tool_calls"][0]["id"] == "c1"  # the call and its result stay together
+
+
+def test_summary_reports_the_newest_one(tmp_path: Path) -> None:
+    session = make(
+        tmp_path,
+        {"role": "summary", "content": "the first gist"},
+        {"role": "assistant", "content": "more"},
+        {"role": "summary", "content": "the second gist"},
+    )
+    assert session.summary() == "the second gist"
+    assert make(tmp_path, {"role": "user", "content": "hi"}).summary() == ""
+
+
 def test_repair_answers_dangling_tool_calls(tmp_path: Path) -> None:
     session = Session.create(tmp_path)
     session.append({"role": "user", "content": "go"})
