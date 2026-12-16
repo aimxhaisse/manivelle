@@ -5,6 +5,7 @@ picker. The scenario is always the test; no wrappers."""
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from manivelle.agent import Agent
 from manivelle.session import Session, list_sessions
 from manivelle.tui import MAX_PROMPT_ROWS, Assistant, Block, ManivelleApp, PromptArea, PromptHistory, SessionPicker
 from manivelle.tools import Tool, ToolContext
-from manivelle.types import Delta, ToolCallDelta
+from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
 
 
 class FakeProvider:
@@ -42,6 +43,7 @@ class Echo(Tool[EchoArgs]):
 
     args_model = EchoArgs
     description = "Echo text back."
+    intent = Intent(what="echo", where="args.text")
 
     async def run(self, args: EchoArgs, ctx: ToolContext) -> str:
         return f"echo: {args.text}"
@@ -56,6 +58,7 @@ class Hang(Tool[HangArgs]):
 
     args_model = HangArgs
     description = "hangs forever"
+    intent = Intent(what="hang")
 
     async def run(self, args: HangArgs, ctx: ToolContext) -> str:  # pragma: no cover
         await asyncio.Event().wait()
@@ -64,6 +67,11 @@ class Hang(Tool[HangArgs]):
 
 def _agent(tmp: Path, chunks: list[list[Delta]], tools: list | None = None) -> Agent:
     return Agent(FakeProvider(chunks), cwd=tmp, tools=tools if tools is not None else [])
+
+
+def _call_delta(text: str) -> Delta:
+    """A streamed call to the `Echo` tool (the shape the agent assembles)."""
+    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments=json.dumps({"text": text})))
 
 
 def _blocks(app: ManivelleApp, kind: str) -> list[Block]:
@@ -147,6 +155,67 @@ async def test_the_three_kinds_get_their_own_blocks() -> None:
             assert "echo: hey" in tools[0].source  # the result landed in the same block
             assert len(assistants) == 2  # text before the call, text after: two blocks
             assert "done" in assistants[1].text
+
+
+async def test_a_tool_block_shows_its_intent_and_hides_the_output() -> None:
+    """The one line the tool declared for the call, with the output held back:
+    the transcript reads as the shape of the work, not as a log."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _send(app, pilot, "go")
+            tool = _blocks(app, "tool")[0]
+            rendered = _block_text(tool)
+            assert "echo hey" in rendered  # the intent, in place of the arguments
+            assert "echo: hey" not in rendered  # ... and the output is not drawn
+            assert "hidden" in rendered  # but the reader is told what is behind it
+
+
+async def test_ctrl_t_shows_the_trace_for_the_whole_transcript() -> None:
+    """The toggle is live, not just for what comes next: every block on screen
+    flips, and flipping back hides the output again."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _send(app, pilot, "go")
+            tool = _blocks(app, "tool")[0]
+            assert "echo: hey" not in _block_text(tool)
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            assert tool.trace and "echo: hey" in _block_text(tool)
+            assert any("tool trace on" in block.source for block in _blocks(app, "notice"))
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            assert not tool.trace and "echo: hey" not in _block_text(tool)
+
+
+async def test_an_error_is_shown_whether_the_trace_is_on_or_not() -> None:
+    """A failed call is the one output worth reading without asking for it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            tool = await app._add_tool_call(ToolCall(id="c9", name="echo", arguments='{"text": "x"}'))
+            tool.set("Error: boom")
+            assert "Error: boom" in _block_text(tool)
+
+
+async def test_the_trace_toggle_survives_into_a_restored_transcript() -> None:
+    """Replaying a session keeps whatever the reader last chose."""
+    with tempfile.TemporaryDirectory() as tmp:
+        original = _restored_agent(Path(tmp))
+        agent = _agent(Path(tmp), [[Delta(text="continued\n")]])
+        agent.adopt_session(Session.open(original.session.path))
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert "echo: hi" not in _block_text(_blocks(app, "tool")[0])  # off by default
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            tool = _blocks(app, "tool")[0]
+            assert tool.trace and "echo: hi" in _block_text(tool)
 
 
 async def test_history_up_down_in_the_app() -> None:

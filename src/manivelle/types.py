@@ -29,11 +29,18 @@ def new_id() -> str:
 
 @dataclass(slots=True)
 class ToolCall:
-    """A tool invocation requested by the model."""
+    """A tool invocation requested by the model.
+
+    `intent` is filled in by the agent after the call is assembled: the tool's
+    own one-line description of what it is doing and why, plus the argument it
+    acts on. It travels with the call to the UI (which shows it instead of the
+    raw trace) and into the session log (see `Agent._assistant_entry`).
+    """
 
     id: str
     name: str
     arguments: str = ""  # raw JSON string, as sent by the provider (may stream in fragments)
+    intent: Intent | None = None
 
     @property
     def parsed(self) -> dict[str, Any]:
@@ -44,7 +51,53 @@ class ToolCall:
         return value if isinstance(value, dict) else {}
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "name": self.name, "arguments": self.arguments}
+        data = {"id": self.id, "name": self.name, "arguments": self.arguments}
+        if self.intent is not None:
+            data["intent"] = self.intent.to_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ToolCall:
+        """A stored (or streamed) call, its intent included when there is one."""
+        intent = data.get("intent")
+        return cls(
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or ""),
+            arguments=str(data.get("arguments") or ""),
+            intent=Intent.from_dict(intent) if isinstance(intent, dict) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Intent:
+    """A tool's account of one call, in the shape the display wants.
+
+    `what` is the point, in the tool's own words ("read a file"), `where` the
+    argument that carries it ("args.path"), `value` that argument's content.
+    A tool declares the first two (`Tool.intent`); the agent fills in `value`
+    from the arguments of each call, so one declaration covers every use.
+    Frozen, because the same declaration is shared by every call.
+    """
+
+    what: str = ""
+    where: str = ""
+    value: str = ""
+
+    @property
+    def field(self) -> str:
+        """The argument `where` names, without its `args.` prefix ("")."""
+        return self.where[len("args.") :] if self.where.startswith("args.") else ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {"what": self.what, "where": self.where, "value": self.value}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Intent:
+        return cls(
+            what=str(data.get("what") or ""),
+            where=str(data.get("where") or ""),
+            value=str(data.get("value") or ""),
+        )
 
 
 @dataclass(slots=True)
@@ -137,6 +190,16 @@ class Error:
 
 
 Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
+
+
+class ToolError(TypeError):
+    """A tool is not shaped the way the harness needs it to be.
+
+    Raised when a tool is registered without declaring its `intent` — the
+    one line the transcript and the session log show for its calls. A
+    `TypeError`, so a plugin that hands over something that is not a usable
+    tool fails as that, and not as a silent fallback.
+    """
 
 
 class ToolBlocked(Exception):

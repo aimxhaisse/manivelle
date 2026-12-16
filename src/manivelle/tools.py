@@ -4,6 +4,12 @@ A tool is a class subclassing `Tool[ArgsModel]` where `ArgsModel` is a
 pydantic model. The JSON schema sent to the model is generated from it, and
 arguments are validated before `run()` sees them.
 
+Every tool also declares an `Intent`: the point of a call of it, in the
+tool's own words (`what`), and the argument the call is about (`where`). The
+agent fills the argument's value in per call (`Tool.intent_of`), logs it with
+the call, and the UI shows it in place of the raw trace — so a session can be
+read without replaying its tool output.
+
 Contents: `ToolContext` (the cwd and path resolution a tool gets besides its
 arguments), the `Tool` base class (spec generation, validation, `run`), and
 the built-ins that mirror pi's defaults — `Bash`, `Read`, `Write`, `Edit` —
@@ -18,13 +24,14 @@ import os
 import re
 import signal
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
-from .types import ToolCall
+from .types import Intent, ToolCall
 
 MAX_OUTPUT = 50_000  # characters of tool output fed back to the model
 
@@ -43,10 +50,24 @@ class ToolContext:
 
 
 class Tool(Generic[ArgsT], ABC):
-    """Base class for tools. Subclasses set `args_model` and implement `run`."""
+    """Base class for tools. Subclasses set `args_model`, `description`, and
+    `intent`, implement `run`, and are done.
+
+    `intent` is the tool's one line for a call: `Intent(what=..., where=...)`,
+    where `what` is the point in the tool's own words and `where` the argument
+    it operates on, named `"args.<field>"`. The argument's value is filled in
+    per call (`Tool.intent_of`). That line is what the transcript and the
+    session log show in place of the raw trace; the value stays out of the
+    model's request, which is none of its business.
+
+    `intent` is mandatory — `Agent.register_tool` refuses a tool that does not
+    declare one (`ToolError`), plugins included. `where` is optional: plenty of
+    points (a command, a search) are not about one argument.
+    """
 
     args_model: ClassVar[type[ArgsT]]
     description: ClassVar[str] = ""
+    intent: ClassVar[Intent] = Intent()  # the declaration; empty means "nothing to say"
 
     @property
     def name(self) -> str:
@@ -67,12 +88,34 @@ class Tool(Generic[ArgsT], ABC):
         args = self.args_model.model_validate(call.parsed)
         return await self.run(args, ctx)
 
+    def intent_of(self, call: ToolCall) -> Intent:
+        """The declared intent of this call, with its value read out of the arguments.
+
+        The declaration says which argument carries the point; this reads it.
+        A field that is not there (a tool called with junk arguments) yields an
+        empty value rather than an error — a broken call should show as broken,
+        not raise in the middle of the transcript.
+        """
+        declared = self.intent
+        field = declared.field
+        return replace(declared, value=one_line(str(call.parsed.get(field) or "")))
+
     @abstractmethod
     async def run(self, args: ArgsT, ctx: ToolContext) -> str: ...
 
 
 def _snake_case(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def one_line(value: Any, limit: int = 120) -> str:
+    """A value folded onto one line and cut to `limit` characters.
+
+    Display-only, and shared because two places need it: the transcript's
+    tool block and the one-liner the session log keeps.
+    """
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _truncate(text: str) -> str:
@@ -110,6 +153,8 @@ class Bash(Tool[BashArgs]):
     args_model = BashArgs
     description = "Run a shell command and return its combined output."
 
+    intent = Intent(what="run a shell command", where="args.command")
+
     async def run(self, args: BashArgs, ctx: ToolContext) -> str:
         try:
             process = await asyncio.create_subprocess_shell(
@@ -142,6 +187,8 @@ class Read(Tool[ReadArgs]):
     args_model = ReadArgs
     description = "Read a text file. Returns content with line numbers."
 
+    intent = Intent(what="read a file", where="args.path")
+
     async def run(self, args: ReadArgs, ctx: ToolContext) -> str:
         path = ctx.resolve(args.path)
         if not path.is_file():
@@ -165,6 +212,8 @@ class Write(Tool[WriteArgs]):
     args_model = WriteArgs
     description = "Write content to a file, creating parent directories. Overwrites."
 
+    intent = Intent(what="write a file", where="args.path")
+
     async def run(self, args: WriteArgs, ctx: ToolContext) -> str:
         path = ctx.resolve(args.path)
         try:
@@ -184,6 +233,8 @@ class EditArgs(BaseModel):
 class Edit(Tool[EditArgs]):
     args_model = EditArgs
     description = "Replace an exact text span in a file. Fails if old_text is not unique."
+
+    intent = Intent(what="edit a file", where="args.path")
 
     async def run(self, args: EditArgs, ctx: ToolContext) -> str:
         path = ctx.resolve(args.path)

@@ -123,7 +123,7 @@ tools, intercept tool calls, and observe results:
 
 ```python
 # myplugin.py
-from manivelle import Agent, Tool, ToolCall, ToolContext, ToolBlocked
+from manivelle import Agent, Intent, Tool, ToolCall, ToolContext, ToolBlocked
 from pydantic import BaseModel, Field
 
 class NowArgs(BaseModel):
@@ -132,6 +132,7 @@ class NowArgs(BaseModel):
 class Now(Tool[NowArgs]):
     args_model = NowArgs
     description = "Current time in a timezone."
+    intent = Intent(what="check the time")
     async def run(self, args: NowArgs, ctx: ToolContext) -> str:
         ...
 
@@ -173,11 +174,33 @@ class GreetArgs(BaseModel):
 class Greet(Tool[GreetArgs]):
     args_model = GreetArgs
     description = "Greet someone."
+    intent = Intent(what="greet", where="args.name")
     async def run(self, args: GreetArgs, ctx: ToolContext) -> str:
         return f"Hello, {args.name}!"
 
 agent.register_tool(Greet())
 ```
+
+Every tool also declares an **intent**: the one line a call of it is *about* —
+`what` says the point in the tool's own words, `where` names the argument it
+operates on (`"args.name"`), and the agent reads that argument's value out of
+each call. That line is what the transcript shows and what the session log
+keeps next to the call, so a conversation can be read without replaying its
+tool output:
+
+```
+⚙ · read a file src/manivelle/tui.py
+⚙ · run a shell command pytest -q
+```
+
+The intent is for the reader only — it never goes back to the model, which
+keeps seeing the arguments as it asked for them.
+
+It is **mandatory**: `agent.register_tool()` refuses a tool with no `what`,
+plugin tools included, and says so by name (`ToolError`). A transcript where
+one line means nothing is not worth reading, so the rule is kept in the one
+place every tool passes through rather than in each caller. `where` stays
+optional — a command or a search is not about one argument.
 
 ## Custom providers
 
@@ -203,12 +226,12 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
 - **user** (`❯`, accent) — what you sent;
 - **thinking** (`💭 thinking`, secondary) — the model's reasoning, streaming in
   as it thinks;
-- **tool** (`⚙ bash · <command>`, primary) — the call and its output, bounded
-  and colored by error;
+- **tool** (`⚙ bash · run a shell command pytest -q`, primary) — the call's
+  declared intent in place of its arguments, and its output behind `ctrl+t`;
 - **output** (default) — the model's answer, rendered as **markdown** while it
   streams (Textual's own `Markdown` widget: headings, lists, links, fenced
   code); every line the model wrote stays its own line;
-- **notices** (warning/error) — compaction, errors, command output.
+- **notices** (warning/error) — compaction, errors, and whatever a `/command` says.
 
 | key | action |
 |---|---|
@@ -218,6 +241,7 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
 | `ctrl+a` / `ctrl+e` | start / end of the line (stock `TextArea` emacs keys) |
 | `ctrl+k` / `ctrl+w` / `ctrl+u` | kill to end / word / start (stock `TextArea`) |
 | `ctrl+z` / `ctrl+y` | undo / redo |
+| `ctrl+t` | tool trace: show the output behind each call, or only its one line |
 | `ctrl+c` | interrupt the agent / clear the prompt |
 | `ctrl+d` | quit |
 | mouse wheel | scroll the conversation back / forward |
@@ -228,13 +252,19 @@ the follow. The prompt box starts at one row and grows with your text (wrapped
 rows count too) up to five, then scrolls inside itself so a long paste can't
 eat the transcript.
 
+By default a tool block is one line — the intent the tool declared — with the
+output held back behind a `… hidden — ctrl+t to show it` note. `ctrl+t`
+(`/trace [on|off]` in line mode) flips the whole transcript, including what
+is already on screen, and errors are shown either way. The session log always
+keeps both, so nothing is lost by reading the short version.
+
 You can keep typing while the agent works (anything you send queues until
 the turn ends); `ctrl+c` interrupts and repairs the session (dangling tool
 calls get an "interrupted" result). Multi-line pastes arrive via bracketed
 paste and land in the prompt intact.
 
 REPL commands: `/help`, `/tools`, `/new` (fresh session + fresh stats),
-`/resume [id]` (pick up a stored session), `/exit`.
+`/resume [id]` (pick up a stored session), `/trace [on|off]`, `/exit`.
 
 ## Tests
 

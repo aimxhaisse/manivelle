@@ -228,8 +228,15 @@ def one_line(text: str, width: int = PREVIEW_CHARS) -> str:
 
 
 def provider_message(message: dict[str, Any]) -> dict[str, Any]:
-    """A stored message as the provider should see it: no transcript-only fields."""
-    return {key: value for key, value in message.items() if key != "reasoning"}
+    """A stored message as the provider should see it: no transcript-only fields.
+
+    `reasoning` and each call's `intent` are for the reader — a restored
+    transcript still shows them, the model gets neither.
+    """
+    stripped = {key: value for key, value in message.items() if key != "reasoning"}
+    if calls := stripped.get("tool_calls"):
+        stripped["tool_calls"] = [{k: v for k, v in call.items() if k != "intent"} for call in calls]
+    return stripped
 
 
 def _safe_cut(messages: list[dict[str, Any]], start: int) -> int:

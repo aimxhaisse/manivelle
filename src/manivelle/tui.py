@@ -6,9 +6,15 @@ output, notice — all sharing one look), and a `TextArea` prompt with
 emacs-friendly keys. Wrapping, scrolling, selection, and the editor are all
 stock Textual; the only real logic here is turning agent events into blocks.
 
+A tool block shows the one line its call declared (`format_call`) and keeps
+the output behind `ctrl+t` (`ManivelleApp.action_toggle_trace`), which flips
+the whole transcript between the shape of the work and its details. Errors are
+shown either way: a failed call is worth reading without asking.
+
 Contents: `Spinner` (the non-TUI spinner, used by print mode and the line
 REPL), the display helpers shared with line mode (`stats_text`,
-`format_call`, `result_lines`, `print_sessions`, `run_command`),
+`format_call`, `result_lines`, `trace_notice`, `print_sessions`,
+`run_command`),
 `PromptHistory`, the widgets (`Transcript`, `Assistant`, `Block`,
 `PromptArea`), `ManivelleApp`, and `SessionPicker` (the menu `--resume`
 without an id opens).
@@ -37,7 +43,8 @@ from textual.worker import Worker
 
 from .agent import Agent
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
-from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
+from .tools import one_line
+from .types import Compacted, Error, Intent, ReasoningDelta, TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
 
 MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
 MAX_RESULT_LINES = 50  # tool output lines shown before the "… more" marker
@@ -47,9 +54,10 @@ HELP = """/help    show this help
 /tools   list registered tools
 /new     start a fresh session
 /resume [id]   pick up a stored session (default: the latest)
+/trace   [on|off] show tool output, not just its one-line intent
 /exit    quit (also ctrl+d)"""
 
-HINT = "enter send · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+c interrupt · ctrl+d quit"
+HINT = "enter send · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+t trace · ctrl+c interrupt · ctrl+d quit"
 
 
 class Spinner:
@@ -121,20 +129,24 @@ def resume_latest(agent: Agent) -> Session:
     return agent.adopt_session(session)
 
 
-def _one_line(value: Any, limit: int = 120) -> str:
-    """A value folded onto one line and cut to `limit` characters."""
-    text = " ".join(str(value).split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def trace_notice(on: bool) -> str:
+    """What the trace toggle reports, so both REPLs say it the same way."""
+    return f"tool trace {'on: output shown' if on else 'off: intents only'}"
 
 
 def format_call(call: ToolCall) -> str:
-    """A tool call's arguments as one summary: `· command`, or `· key=value`."""
+    """A tool call as the one line it gets in the transcript: `· what · value`.
+
+    That line is the call's intent, which every tool declares (`Tool.intent`).
+    A call with none — a log stored before intents, or a tool the agent does
+    not have — falls back to its arguments, so the block is never blank.
+    """
+    if (intent := call.intent) is not None and (line := " ".join(filter(None, (intent.what, intent.value)))):
+        return f"· {one_line(line)}"
     args = call.parsed
     if not args:
         return ""
-    if command := str(args.get("command", "")).strip():
-        return f"· {_one_line(command)}"
-    return "· " + " ".join(f"{key}={_one_line(value)}" for key, value in args.items())
+    return "· " + " ".join(f"{key}={one_line(value)}" for key, value in args.items())
 
 
 def result_lines(result: str) -> list[str]:
@@ -152,8 +164,10 @@ def is_error_result(result: str) -> bool:
 async def run_command(agent: Agent, emit: Callable[[str], Awaitable[None]], text: str) -> bool:
     """Run a /command. Returns False when the REPL should exit.
 
-    `/resume` is not here: restoring a session means rebuilding the
-    transcript, which only the caller can do (see `ManivelleApp._resume`).
+    Two commands are not here, because both are about the transcript rather
+    than the agent: `/resume`, which means rebuilding the blocks from another
+    document (`ManivelleApp._resume`), and `/trace`, which is a display flag
+    (`ManivelleApp.action_toggle_trace`, and the line REPL's own `show_trace`).
     """
     command = text.partition(" ")[0]
     if command in ("/exit", "/quit"):
@@ -292,18 +306,30 @@ class Block(Static):
     Every kind shares the same shape (a left border tinted by kind, see the
     app's CSS), so the eye sorts them at a glance. The source text is kept
     on the widget, so streaming updates are just `set(new_text)` + refresh.
+
+    A tool block holds two things: `source`, what the tool returned, and the
+    one line the block shows for it (`render` decides which, following the
+    app's `trace`). Switching that line re-renders in place, so the toggle is
+    live for the whole conversation, not just for what comes next.
     """
 
-    def __init__(self, kind: str, source: str = "", call: ToolCall | None = None) -> None:
+    def __init__(self, kind: str, source: str = "", call: ToolCall | None = None, trace: bool = False) -> None:
         super().__init__(classes=f"block {kind}")
         self.kind = kind
         self.source = source
         self.call = call  # tool blocks only: what was invoked
+        self.trace = trace  # tool blocks only: show the output, not just the intent
 
     def set(self, source: str) -> None:
         """Replace the block's content and re-render it."""
         self.source = source
         self.refresh()
+
+    def set_trace(self, trace: bool) -> None:
+        """Show the output or just the intent, without touching what was run."""
+        if self.trace != trace:
+            self.trace = trace
+            self.refresh()
 
     def render(self) -> Any:
         match self.kind:
@@ -330,11 +356,19 @@ class Block(Static):
         out.append(f"⚙ {self.call.name if self.call else 'tool'}", style="bold")
         if self.call and (summary := format_call(self.call)):
             out.append(f" {summary}", style="dim")
-        if self.source:  # the result, once it arrived
+        if self.source and (self.trace or is_error_result(self.source)):
             tone = "red" if is_error_result(self.source) else "dim"
             for line in result_lines(self.source):
                 out.append(f"\n{line}", style=tone)
+        elif self.source:  # trace off: the output is still there, one row down
+            out.append(f"\n{self._hidden_note()}", style="dim italic")
         return out
+
+    def _hidden_note(self) -> str:
+        """Where the output went while the trace is off, and how to get it back."""
+        lines = len(result_lines(self.source))  # the marker included: a cut output says so too
+        plural = "" if lines == 1 else "s"
+        return f"· {lines} line{plural} of output hidden — ctrl+t to show it"
 
 
 class PromptArea(TextArea):
@@ -406,6 +440,7 @@ class ManivelleApp(App[None]):
 
     BINDINGS = [
         Binding("ctrl+c", "interrupt", "interrupt / clear", priority=True),
+        Binding("ctrl+t", "toggle_trace", "tool output", priority=True),
         Binding("ctrl+d", "exit_app", "quit", priority=True),
     ]
 
@@ -421,6 +456,7 @@ class ManivelleApp(App[None]):
         self._turn: Worker | None = None
         self._spinner: Timer | None = None
         self._frame = 0
+        self.trace = False  # tool blocks show their intent; ctrl+t shows the output too
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
@@ -483,13 +519,13 @@ class ManivelleApp(App[None]):
             elif role == "summary":
                 await self._notice("… context compacted")
             elif role == "tool":
-                if block := self._tools.get(str(message.get("tool_call_id"))):
+                if block := self._tool_block(str(message.get("tool_call_id"))):
                     block.set(str(message.get("content") or ""))
             elif role == "assistant":
                 if reasoning := message.get("reasoning"):
                     await self._stream_thinking(reasoning)
                 for call in message.get("tool_calls") or []:
-                    self._tools[call["id"]] = await self._add(Block("tool", call=ToolCall(**call)))
+                    self._tools[call["id"]] = await self._add_tool_call(ToolCall.from_dict(call))
                 if content := message.get("content"):
                     self._assistant = await self._add(Assistant())
                     await self._assistant.feed(content)
@@ -501,6 +537,14 @@ class ManivelleApp(App[None]):
         await self._close()
         await self._add(Block("user", text))
 
+    async def _add_tool_call(self, call: ToolCall) -> Block:
+        """A tool block for a call, showing its intent and waiting for the result."""
+        return await self._add(Block("tool", call=call, trace=self.trace))
+
+    def _tool_block(self, call_id: str) -> Block | None:
+        """The block a result belongs to, by the id of the call it answers."""
+        return self._tools.get(call_id)
+
     # -- the turn pipeline ----------------------------------------------------
 
     async def _on_event(self, event: object) -> None:
@@ -511,10 +555,10 @@ class ManivelleApp(App[None]):
                 await self._stream_thinking(text)
             case ToolStarted(call=call):
                 await self._close()
-                self._tools[call.id] = await self._add(Block("tool", call=call))
+                self._tools[call.id] = await self._add_tool_call(call)
             case ToolFinished(call=call, result=result):
                 await self._close()
-                if block := self._tools.get(call.id):
+                if block := self._tool_block(call.id):
                     block.set(result)
             case Compacted(summary=summary):
                 await self._notice(f"… context compacted ({len(summary)}-char summary)")
@@ -586,6 +630,8 @@ class ManivelleApp(App[None]):
         await self._add_user(text)
         if text.partition(" ")[0] == "/resume":
             await self._resume(text)
+        elif text.partition(" ")[0] == "/trace":
+            await self.action_toggle_trace()  # the command is the key: same flag, same notice
         elif text.startswith("/"):
             if not await run_command(self.agent, self._emit, text):
                 self.exit()
@@ -610,6 +656,18 @@ class ManivelleApp(App[None]):
         self.query_one("#prompt", PromptArea).text = ""
         self.history.index = -1
         self.history.draft = ""
+
+    async def action_toggle_trace(self) -> None:
+        """ctrl+t: show tool output, or only the one line each call is about.
+
+        Every block on screen follows at once — a transcript you can flip
+        between the shape of the work and its details. The session log keeps
+        both either way; this is only about what is drawn.
+        """
+        self.trace = not self.trace
+        for block in self._tools.values():
+            block.set_trace(self.trace)
+        await self._notice(trace_notice(self.trace))
 
     def action_exit_app(self) -> None:
         self.exit()

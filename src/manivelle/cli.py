@@ -8,7 +8,8 @@ a run picks up (`--session`, `--resume`, `--continue`, or new),
 `print_session_log` for echoing a restored session in line mode,
 `run_prompt` for one-shot print mode (raw markdown on stdout so pipes stay
 clean, notices on stderr), and `line_repl`/`print_event` for the fallback
-REPL used when stdout is piped. `main` is the console-script entry point.
+REPL used when stdout is piped — which owns its own `/trace` flag, the same
+one `ctrl+t` flips in the TUI. `main` is the console-script entry point.
 """
 
 from __future__ import annotations
@@ -32,13 +33,15 @@ from .tui import (
     Spinner,
     format_call,
     fullscreen_repl,
+    is_error_result,
     print_sessions,
     resume_latest,
     result_lines,
     run_command,
     stats_text,
+    trace_notice,
 )
-from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolFinished, ToolStarted
+from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolError, ToolFinished, ToolStarted
 
 DEFAULT_CONFIG_PATH = Path("~/.config/manivelle/config.toml")
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0", None)
@@ -161,8 +164,12 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
     print(f"{DIM}{stats_text(agent)}{RESET}", file=sys.stderr)
 
 
-def print_event(event: object) -> None:
-    """Print one agent event: the answer on stdout, everything else around it."""
+def print_event(event: object, show_trace: bool = False) -> None:
+    """Print one agent event: the answer on stdout, everything else around it.
+
+    Tool output follows `show_trace` as it does in the TUI: one line per call
+    by default, the output too when the reader asked for the trace.
+    """
     if isinstance(event, TextDelta):
         sys.stdout.write(event.text)
     elif isinstance(event, ReasoningDelta):
@@ -170,8 +177,9 @@ def print_event(event: object) -> None:
     elif isinstance(event, ToolStarted):
         print(f"⚙ {format_call(event.call)}")
     elif isinstance(event, ToolFinished):
-        for line in result_lines(event.result):
-            print(line)
+        if show_trace or is_error_result(event.result):
+            for line in result_lines(event.result):
+                print(line)
     elif isinstance(event, Compacted):
         print(f"{DIM}… context compacted{RESET}")
     elif isinstance(event, Error):
@@ -211,6 +219,8 @@ async def line_repl(agent: Agent) -> None:
     print(f"{DIM}{HELP}{RESET}")
     import readline  # noqa: F401  # native arrow-key prompt history in input()
 
+    show_trace = False  # as in the TUI: one line per call until /trace says otherwise
+
     async def emit(line: str) -> None:
         print(line)
 
@@ -229,6 +239,11 @@ async def line_repl(agent: Agent) -> None:
             if command == "/resume":  # the one command that shows a conversation
                 resume_session(agent, text.partition(" ")[2].strip())
                 continue
+            if command == "/trace":  # the display flag this REPL owns (see run_command)
+                state = text.partition(" ")[2].strip().lower()
+                show_trace = show_trace if not state else state in ("on", "1", "true", "yes")
+                await emit(trace_notice(show_trace))
+                continue
             if not await run_command(agent, emit, text):
                 return
             continue
@@ -238,7 +253,7 @@ async def line_repl(agent: Agent) -> None:
         try:
             async for event in agent.chat(text):
                 await spinner.stop()
-                print_event(event)
+                print_event(event, show_trace)
         except (ProviderError, OSError) as exc:
             print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
         except KeyboardInterrupt:
@@ -296,7 +311,10 @@ def main(argv: list[str] | None = None) -> None:
         print_sessions(directory)
         return
     cfg = load_config(args.config)
-    agent = make_agent(args, cfg)
+    try:
+        agent = make_agent(args, cfg)
+    except ToolError as exc:  # a plugin or tool that is not shaped right
+        sys.exit(f"manivelle: {exc}")
     if args.resume is not None and not args.resume.strip():  # no id: ask which one
         chosen = pick_for(args, directory)
         agent.resume(chosen.id)  # the same road as `--resume <id>`: adopt and repair
