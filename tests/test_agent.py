@@ -20,21 +20,35 @@ from manivelle import (
     ToolStarted,
     TurnDone,
 )
-from manivelle.tools import Tool, ToolContext
+from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.types import Compacted, Intent, Usage
 from pydantic import BaseModel, Field
 
 
 class EchoArgs(BaseModel):
     text: str = Field(description="Text to echo.")
+    intent: IntentArg
 
 
 class Echo(Tool[EchoArgs]):
     args_model = EchoArgs
     description = "Echo text back."
-    intent = Intent(what="echo", where="args.text")
 
     async def run(self, args: EchoArgs, ctx: ToolContext) -> str:
+        return f"echo: {args.text}"
+
+
+class QuietArgs(BaseModel):
+    """An argument model with no account field: only the fallback is possible."""
+
+    text: str = ""
+
+
+class SilentEcho(Tool[QuietArgs]):
+    args_model = QuietArgs
+    intent = Intent(what="echo", where="args.text")
+
+    async def run(self, args: QuietArgs, ctx: ToolContext) -> str:
         return f"echo: {args.text}"
 
 
@@ -51,10 +65,10 @@ class FakeProvider:
             yield delta
 
 
-def make_agent(tmp: Path, provider: FakeProvider, **kwargs: Any) -> Agent:
+def make_agent(tmp: Path, provider: FakeProvider, tools: list[Tool[Any]] | None = None, **kwargs: Any) -> Agent:
     """An agent whose session log lives directly in `tmp` (no `.manivelle/...`)."""
     session = Session.create(tmp)
-    return Agent(provider, cwd=tmp, session=session, tools=[Echo()], **kwargs)
+    return Agent(provider, cwd=tmp, session=session, tools=[Echo()] if tools is None else tools, **kwargs)
 
 
 def collect(agent: Agent, text: str) -> list[Any]:
@@ -80,7 +94,7 @@ def test_tool_call_round_trip(tmp_path: Path) -> None:
             [
                 Delta(text="let me echo"),
                 _tc(0, "c1", "echo", '{"te'),
-                _tc(0, None, None, 'xt": "hey"}'),
+                _tc(0, None, None, 'xt": "hey", "intent": {"what": "echo it back", "where": "args.text"}}'),
             ],
             [Delta(text="done")],
         ]
@@ -103,31 +117,57 @@ def _tc(index: int, id: str | None, name: str | None, arguments: str | None) -> 
     return Delta(tool_call=ToolCallDelta(index=index, id=id, name=name, arguments=arguments))
 
 
-def test_a_call_travels_with_its_one_line_intent(tmp_path: Path) -> None:
-    """The tool says what a call of it is for; the agent attaches that to the
-    call, so the UI and the log can show a line instead of the raw arguments."""
-    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "hey"}')], [Delta(text="ok")]])
+def _echo_call(name: str = "echo", text: str = "hey", account: dict[str, str] | None = None, index: int = 0) -> Delta:
+    """A call to `Echo` as the model writes it, account included (or as given)."""
+    arguments = json.dumps(
+        {"text": text, "intent": account or {"what": f"echo {text} back", "where": "args.text"}}
+    )
+    return _tc(index, "c2" if index else "c1", name, arguments)
+
+
+def test_a_call_travels_with_the_account_it_came_with(tmp_path: Path) -> None:
+    """The model says what the call is for; the tool reads the argument that
+    account names into `value`, so the transcript shows the model's own words."""
+    provider = FakeProvider([[_echo_call(), Delta(text="ok")], []])
     agent = make_agent(tmp_path, provider)
     events = collect(agent, "go")
     started = next(e for e in events if isinstance(e, ToolStarted))
-    assert started.call.intent == Intent(what="echo", where="args.text", value="hey")
+    assert started.call.intent == Intent(what="echo hey back", where="args.text", value="hey")
+
+
+def test_a_call_without_an_account_falls_back_to_the_tool(tmp_path: Path) -> None:
+    """Not every model fills the field in; the tool's own declaration is there."""
+    provider = FakeProvider([[_tc(0, "c1", "silent_echo", '{"text": "hey"}'), Delta(text="ok")], []])
+    agent = make_agent(tmp_path, provider, tools=[SilentEcho()])
+    collect(agent, "go")
+    logged = agent.session.entries[1].message["tool_calls"][0]
+    assert logged["intent"] == {"what": "echo", "where": "args.text", "value": ""}
 
 
 def test_the_intent_is_logged_and_never_sent_back(tmp_path: Path) -> None:
     """It is for the reader, not the model: the log keeps it, the request drops it."""
-    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "hey"}')], [Delta(text="ok")]])
+    provider = FakeProvider([[_echo_call(), Delta(text="ok")], []])
     agent = make_agent(tmp_path, provider)
     collect(agent, "go")
     logged = agent.session.entries[1].message["tool_calls"][0]
-    assert logged["intent"] == {"what": "echo", "where": "args.text", "value": "hey"}
-    assert "intent" not in json.dumps(agent.session.messages())  # the model never sees it
+    assert logged["intent"] == {"what": "echo hey back", "where": "args.text", "value": "hey"}
+    sent = provider.requests[-1][2]["tool_calls"][0]  # the next request: the call as it was sent
+    assert json.loads(sent["arguments"]) == {"text": "hey", "intent": {"what": "echo hey back", "where": "args.text"}}
+    assert "intent" not in sent  # ... and the account we filled in is not part of it
 
 
 def test_an_unknown_tool_call_keeps_no_intent(tmp_path: Path) -> None:
     """No tool by that name means nothing to ask; the arguments stand for it."""
     # one stream, two indices: a call the agent has no tool for, next to a real one
     provider = FakeProvider(
-        [[_tc(0, "c1", "nope", '{"a": 1}'), _tc(1, "c2", "echo", '{"text": "hi"}')], [Delta(text="ok")]]
+        [
+            [
+                _tc(0, "c1", "nope", '{"a": 1}'),
+                _echo_call(text="hi", account={"what": "say hi"}, index=1),
+            ],
+            [Delta(text="ok")],
+            [],
+        ]
     )
     agent = make_agent(tmp_path, provider)
     collect(agent, "go")
@@ -349,9 +389,10 @@ def test_async_plugin_setup_is_awaited(tmp_path: Path) -> None:
     plugin = tmp_path / "async_plugin.py"
     plugin.write_text(
         "from manivelle import Agent, Intent, Tool, ToolContext\n"
+        "from manivelle.tools import IntentArg\n"
         "from pydantic import BaseModel\n"
         "class A(BaseModel):\n"
-        "    pass\n"
+        "    intent: IntentArg\n"
         "class Late(Tool[A]):\n"
         "    args_model = A\n"
         "    description = 'late'\n"
@@ -361,7 +402,7 @@ def test_async_plugin_setup_is_awaited(tmp_path: Path) -> None:
         "async def setup(agent: Agent) -> None:\n"
         "    agent.register_tool(Late())\n"
     )
-    provider = FakeProvider([[_tc(0, "c1", "late", "{}")], [Delta(text="ok")]])
+    provider = FakeProvider([[_tc(0, "c1", "late", '{"intent": {"what": "late"}}')], [Delta(text="ok")], []])
     agent = make_agent(tmp_path, provider)
 
     async def go() -> None:
@@ -408,7 +449,7 @@ def test_a_plugin_tool_without_an_intent_is_refused(tmp_path: Path) -> None:
         "    agent.register_tool(Silent())\n"
     )
     agent = make_agent(tmp_path, FakeProvider([]))
-    with pytest.raises(ToolError, match="Silent declares no intent"):
+    with pytest.raises(ToolError, match="cannot say what a call of it is for"):
         load_plugin(agent, plugin)
     assert "silent" not in agent.tools
 

@@ -141,18 +141,15 @@ class Agent:
         self.adopt_session(self.session, restore_stats=True)
 
     def register_tool(self, tool: Tool[Any]) -> None:
-        """Add a tool. It must declare its `intent`: what a call of it is for.
-
-        Every path a tool arrives by goes through here — the built-ins, the
-        `tools=` argument, and plugins (`plugins.py` registers what it finds)
-        — so this is where the rule is kept rather than in each caller. A tool
-        with nothing to say about itself would show a trace it cannot explain,
-        and the transcript is only worth reading if every line means something.
+        """Add a tool. Every path a tool arrives by goes through here — the
+        built-ins, the `tools=` argument, and plugins — so the one rule about
+        tools is kept in one place: it has to be able to show what it is doing.
         """
-        if not tool.intent.what.strip():
+        if not tool.intent.what.strip() and not tool.asks_for_an_account():
             raise ToolError(
-                f"{type(tool).__name__} declares no intent: add `intent = Intent(what=..., where=...)` "
-                "(the one line a call of it is about, and the argument it names)"
+                f"{type(tool).__name__} cannot say what a call of it is for: ask the model for the "
+                "line (`intent: IntentArg` on its argument model) or declare one "
+                "(`intent = Intent(what=...)`)"
             )
         self.tools[tool.name] = tool
 
@@ -260,18 +257,33 @@ class Agent:
             if not usage_seen:  # provider gave no usage: estimate context size
                 self.stats.context_tokens = len(json.dumps(messages)) // 4
             self.remember()  # this request's tokens are part of the session now
-            for call in calls.values():
-                self._label(call)  # every reader below wants the one-line account
             self.session.append(self._assistant_entry(content, calls, reasoning))
             if not calls:
                 yield TurnDone()
                 return
             self.stats.tool_calls += len(calls)
             for call in calls.values():
+                result = await self._run_tool(call)  # which is where the call gets its account
+                self._account_logged(call)
                 yield ToolStarted(call)
-                result = await self._run_tool(call)
                 yield ToolFinished(call, result)
                 self.session.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+    def _account_logged(self, call: ToolCall) -> None:
+        """Put one call's account into the entry that logged it.
+
+        The account is read out of the call's arguments when the tool runs, which
+        is after the entry is written; without this the log would keep the
+        arguments as sent and lose what the run said about them. `messages()`
+        drops the field, so this is about the document alone.
+        """
+        if call.intent is None:
+            return  # nothing said: the arguments stand for the call
+        for entry in self.session.entries:
+            for stored in entry.message.get("tool_calls") or []:
+                if stored.get("id") == call.id:
+                    stored["intent"] = call.intent.to_dict()
+                    return
 
     def _tool_specs(self) -> list[dict[str, Any]]:
         return [tool.spec() for tool in self.tools.values()]
@@ -307,28 +319,13 @@ class Agent:
         if fragment.arguments:
             call.arguments += fragment.arguments
 
-    def _label(self, call: ToolCall) -> ToolCall:
-        """Attach the tool's own one-line account of the call, in place.
-
-        The tool that owns the name is the only one that knows what a call of
-        it is for; asking it here — once the call is whole, before anything
-        reads it — is what lets the UI and the session log show a line instead
-        of a trace. Registered tools all have one (`register_tool` insists);
-        a call to an unknown name has nothing to ask, so it shows its
-        arguments, which is what a failed call deserves.
-        """
-        tool = self.tools.get(call.name)
-        if tool is not None:
-            call.intent = tool.intent_of(call)
-        return call
-
     @staticmethod
     def _assistant_entry(content: str, calls: dict[int, ToolCall], reasoning: str = "") -> dict[str, Any]:
         """The assistant message as it goes into the log.
 
-        Each call carries the one-line intent it was given, so the log can say
-        what the run did without the tool output; the arguments stay, because
-        they are the record of what was actually asked for.
+        Each call carries the account the model gave it, so the log can say what
+        the run did without the tool output; the arguments stay, because they
+        are the record of what was actually asked for.
         """
         return {
             "role": "assistant",

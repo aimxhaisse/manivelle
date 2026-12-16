@@ -6,15 +6,17 @@ output, notice — all sharing one look), and a `TextArea` prompt with
 emacs-friendly keys. Wrapping, scrolling, selection, and the editor are all
 stock Textual; the only real logic here is turning agent events into blocks.
 
-A tool block shows the one line its call declared (`format_call`) and keeps
+A tool block shows what the model said the call was for (`format_call`), then
+the arguments it was given — folded past `MAX_DETAIL_ROWS` until `enter` on an
+empty prompt opens them (`ManivelleApp.action_unfold_arguments`) — and keeps
 the output behind `ctrl+t` (`ManivelleApp.action_toggle_trace`), which flips
 the whole transcript between the shape of the work and its details. Errors are
 shown either way: a failed call is worth reading without asking.
 
 Contents: `Spinner` (the non-TUI spinner, used by print mode and the line
 REPL), the display helpers shared with line mode (`stats_text`,
-`format_call`, `result_lines`, `trace_notice`, `print_sessions`,
-`run_command`),
+`format_call`, `details_of`, `account_of`, `result_lines`, `trace_notice`,
+`print_sessions`, `run_command`),
 `PromptHistory`, the widgets (`Transcript`, `Assistant`, `Block`,
 `PromptArea`), `ManivelleApp`, and `SessionPicker` (the menu `--resume`
 without an id opens).
@@ -26,6 +28,7 @@ import asyncio
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -43,10 +46,11 @@ from textual.worker import Worker
 
 from .agent import Agent
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
-from .tools import one_line
+from .tools import ACCOUNT_FIELD, one_line
 from .types import Compacted, Error, Intent, ReasoningDelta, TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
 
 MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
+MAX_DETAIL_ROWS = 6  # an argument block shows this many before the rest is folded away
 MAX_RESULT_LINES = 50  # tool output lines shown before the "… more" marker
 SPINNER_FRAME_SECONDS = 0.15
 
@@ -54,7 +58,7 @@ HELP = """/help    show this help
 /tools   list registered tools
 /new     start a fresh session
 /resume [id]   pick up a stored session (default: the latest)
-/trace   [on|off] show tool output, not just its one-line intent
+/trace   [on|off] show tool output, not just its one line
 /exit    quit (also ctrl+d)"""
 
 HINT = "enter send · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+t trace · ctrl+c interrupt · ctrl+d quit"
@@ -137,16 +141,33 @@ def trace_notice(on: bool) -> str:
 def format_call(call: ToolCall) -> str:
     """A tool call as the one line it gets in the transcript: `· what · value`.
 
-    That line is the call's intent, which every tool declares (`Tool.intent`).
-    A call with none — a log stored before intents, or a tool the agent does
-    not have — falls back to its arguments, so the block is never blank.
+    That line is the account of the call — the model's own words, read out of the
+    call's arguments — so the arguments are never dumped here. An argument block
+    is the block's business (`Block._tool_renderable`), and it stays out of the
+    account itself.
     """
-    if (intent := call.intent) is not None and (line := " ".join(filter(None, (intent.what, intent.value)))):
-        return f"· {one_line(line)}"
-    args = call.parsed
-    if not args:
-        return ""
-    return "· " + " ".join(f"{key}={one_line(value)}" for key, value in args.items())
+    line = account_of(call).line()
+    return f"· {one_line(line)}" if line else ""
+
+
+def account_of(call: ToolCall) -> Intent:
+    """The account of a call: the one attached to it, or the one in its arguments.
+
+    The account travels in the call's arguments, so a call whose tool the run
+    does not have (an unknown name, a replayed log) still has its line — and a
+    failed call is exactly when it matters.
+    """
+    account = call.intent or Intent.from_dict(call.parsed.get(ACCOUNT_FIELD) or {})
+    if call.intent is not None or not account.what.strip():
+        return account  # the run filled this one in, or there is nothing to read
+    return replace(account, value=one_line(str(call.parsed.get(account.field) or "")))
+
+
+def details_of(call: ToolCall, tools: dict[str, Any]) -> list[str]:
+    """What a call was given, one line per argument, the account left out."""
+    if tool := tools.get(call.name):
+        return tool.details(call)
+    return [f"{key}={one_line(value)}" for key, value in call.parsed.items() if key != ACCOUNT_FIELD]
 
 
 def result_lines(result: str) -> list[str]:
@@ -318,7 +339,8 @@ class Block(Static):
         self.kind = kind
         self.source = source
         self.call = call  # tool blocks only: what was invoked
-        self.trace = trace  # tool blocks only: show the output, not just the intent
+        self.trace = trace  # tool blocks only: the output, not just the one line
+        self.arguments_folded = True  # ... and the arguments, on one line until asked
 
     def set(self, source: str) -> None:
         """Replace the block's content and re-render it."""
@@ -326,10 +348,15 @@ class Block(Static):
         self.refresh()
 
     def set_trace(self, trace: bool) -> None:
-        """Show the output or just the intent, without touching what was run."""
+        """Show the output or just the one line, without touching what was run."""
         if self.trace != trace:
             self.trace = trace
             self.refresh()
+
+    def toggle_arguments(self) -> None:
+        """Show every argument row, or only the first few of them."""
+        self.arguments_folded = not self.arguments_folded
+        self.refresh()
 
     def render(self) -> Any:
         match self.kind:
@@ -356,6 +383,14 @@ class Block(Static):
         out.append(f"⚙ {self.call.name if self.call else 'tool'}", style="bold")
         if self.call and (summary := format_call(self.call)):
             out.append(f" {summary}", style="dim")
+        if self.call and (rows := self.argument_rows()):
+            # what the call was given: the arguments the head did not already
+            # show, one row each, folded onto the first few until asked for
+            shown = MAX_DETAIL_ROWS if self.arguments_folded else len(rows)
+            for line in rows[:shown]:
+                out.append(f"\n{line}", style="dim")
+            if len(rows) > shown:
+                out.append(f"\n{self._fold_note(len(rows) - shown)}", style="dim italic")
         if self.source and (self.trace or is_error_result(self.source)):
             tone = "red" if is_error_result(self.source) else "dim"
             for line in result_lines(self.source):
@@ -363,6 +398,24 @@ class Block(Static):
         elif self.source:  # trace off: the output is still there, one row down
             out.append(f"\n{self._hidden_note()}", style="dim italic")
         return out
+
+    def argument_rows(self) -> list[str]:
+        """The rows this block shows for the call: its arguments, less any the
+        head already printed — an account that names its argument and shows it
+        says it once, not twice."""
+        if self.call is None:
+            return []
+        head = format_call(self.call)
+        return [row for row in details_of(self.call, self.run_tools()) if row not in head]
+
+    def run_tools(self) -> dict[str, Any]:
+        """The run's tools: how to read the arguments of a call it has."""
+        app = self.app
+        return app.agent.tools if isinstance(app, ManivelleApp) else {}
+
+    def _fold_note(self, hidden: int) -> str:
+        """How to get the folded arguments back."""
+        return f"· {hidden} more — enter to show them"
 
     def _hidden_note(self) -> str:
         """Where the output went while the trace is off, and how to get it back."""
@@ -373,10 +426,13 @@ class Block(Static):
 
 class PromptArea(TextArea):
     """The prompt box: enter sends, ctrl+j inserts a newline, ctrl+p/ctrl+n
-    recall history. Everything else is stock `TextArea` — already emacs
-    friendly (ctrl+a/ctrl+e line ends, ctrl+k/ctrl+w/ctrl+u kill, ctrl+z
-    undo) — and the box grows with its content up to `MAX_PROMPT_ROWS`,
-    then scrolls inside itself."""
+    recall history. An enter with nothing typed is not a send: it opens the
+    arguments of the last tool block (`ManivelleApp.action_unfold_arguments`).
+
+    Everything else is stock `TextArea` — already emacs friendly
+    (ctrl+a/ctrl+e line ends, ctrl+k/ctrl+w/ctrl+u kill, ctrl+z undo) — and the
+    box grows with its content up to `MAX_PROMPT_ROWS`, then scrolls inside
+    itself."""
 
     BINDINGS = [
         Binding("ctrl+j", "insert_newline", "insert newline"),
@@ -388,7 +444,8 @@ class PromptArea(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()  # TextArea would otherwise insert a newline
-            await self.app.action_submit()
+            if self.text.strip() or not await self.app.action_unfold_arguments():
+                await self.app.action_submit()  # nothing typed: enter unfolds, it does not send
             return
         await super()._on_key(event)
 
@@ -456,7 +513,7 @@ class ManivelleApp(App[None]):
         self._turn: Worker | None = None
         self._spinner: Timer | None = None
         self._frame = 0
-        self.trace = False  # tool blocks show their intent; ctrl+t shows the output too
+        self.trace = False  # tool blocks show one line; ctrl+t shows the output too
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
@@ -538,7 +595,7 @@ class ManivelleApp(App[None]):
         await self._add(Block("user", text))
 
     async def _add_tool_call(self, call: ToolCall) -> Block:
-        """A tool block for a call, showing its intent and waiting for the result."""
+        """A tool block for a call, showing its one line and waiting for the result."""
         return await self._add(Block("tool", call=call, trace=self.trace))
 
     def _tool_block(self, call_id: str) -> Block | None:
@@ -656,6 +713,24 @@ class ManivelleApp(App[None]):
         self.query_one("#prompt", PromptArea).text = ""
         self.history.index = -1
         self.history.draft = ""
+
+    async def action_unfold_arguments(self) -> bool:
+        """Open the call of the tool block last in view, if it has rows to show.
+
+        Enter does double duty in the prompt box: it submits a message, and with
+        nothing typed it opens the arguments of the call on screen — the one
+        thing a block holds back that is worth a key of its own. Returns whether
+        it had something to open, so the prompt knows not to submit an empty
+        message.
+        """
+        last = None
+        for block in self.query(".block.tool"):
+            if block.argument_rows():
+                last = block  # the transcript is in order, so the last one is the nearest
+        if last is None:
+            return False
+        last.toggle_arguments()
+        return True
 
     async def action_toggle_trace(self) -> None:
         """ctrl+t: show tool output, or only the one line each call is about.

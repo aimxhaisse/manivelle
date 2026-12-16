@@ -123,16 +123,17 @@ tools, intercept tool calls, and observe results:
 
 ```python
 # myplugin.py
-from manivelle import Agent, Intent, Tool, ToolCall, ToolContext, ToolBlocked
+from manivelle import Agent, Tool, ToolCall, ToolContext, ToolBlocked
+from manivelle.tools import IntentArg
 from pydantic import BaseModel, Field
 
 class NowArgs(BaseModel):
     tz: str = "UTC"
+    intent: IntentArg  # the account of a call, written by the model
 
 class Now(Tool[NowArgs]):
     args_model = NowArgs
     description = "Current time in a timezone."
-    intent = Intent(what="check the time")
     async def run(self, args: NowArgs, ctx: ToolContext) -> str:
         ...
 
@@ -170,37 +171,48 @@ sees is generated from it, and arguments are validated before `run()`:
 ```python
 class GreetArgs(BaseModel):
     name: str = Field(description="Who to greet.")
+    intent: IntentArg  # ask the model what this call is for
 
 class Greet(Tool[GreetArgs]):
     args_model = GreetArgs
     description = "Greet someone."
-    intent = Intent(what="greet", where="args.name")
     async def run(self, args: GreetArgs, ctx: ToolContext) -> str:
         return f"Hello, {args.name}!"
 
 agent.register_tool(Greet())
 ```
 
-Every tool also declares an **intent**: the one line a call of it is *about* —
-`what` says the point in the tool's own words, `where` names the argument it
-operates on (`"args.name"`), and the agent reads that argument's value out of
-each call. That line is what the transcript shows and what the session log
-keeps next to the call, so a conversation can be read without replaying its
-tool output:
+Every tool also says what its calls are **about**, and the model does the
+saying: an `intent: IntentArg` field on the argument model puts an `intent`
+argument in the tool's spec (`{"what": ..., "where": "args.<field>"}`), which
+the model fills in per call. The agent reads the argument `where` names into
+`value`, logs the account with the call, and shows it in place of the raw
+trace — so a conversation reads as the shape of the work, in the model's own
+words about *this* call rather than in a label the tool stamped on all of them:
 
 ```
-⚙ · read a file src/manivelle/tui.py
-⚙ · run a shell command pytest -q
+⚙ bash · check that the tests still pass after the fix
+timeout=120
+⚙ read · look at how the picker sizes its columns src/manivelle/tui.py
+limit=40
 ```
 
-The intent is for the reader only — it never goes back to the model, which
+`Tool.intent` is the fallback: a tool may declare `Intent(what=..., where=...)`
+for calls that arrive without an account (a model that skips the field, a log
+stored before there was one), and `intent_field` names a field other than
+`intent` when an argument model needs to. Neither goes back to the model — it
 keeps seeing the arguments as it asked for them.
 
-It is **mandatory**: `agent.register_tool()` refuses a tool with no `what`,
-plugin tools included, and says so by name (`ToolError`). A transcript where
-one line means nothing is not worth reading, so the rule is kept in the one
-place every tool passes through rather than in each caller. `where` stays
-optional — a command or a search is not about one argument.
+Both are checked: `agent.register_tool()` refuses a tool that can do neither
+(`ToolError`), plugin tools included. A transcript where one line means nothing
+is not worth reading, so the rule is kept in the one place every tool passes
+through rather than in each caller.
+
+What a call shows is that line, then its arguments — the ones the account did
+not already name, so nothing is printed twice — one row each, folded past
+`MAX_DETAIL_ROWS` until `enter` (on an empty prompt) opens them. The account is
+read out of the call's arguments rather than from the tool that ran it, so a
+call the run has no tool for still shows the line the model wrote it.
 
 ## Custom providers
 
@@ -226,8 +238,10 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
 - **user** (`❯`, accent) — what you sent;
 - **thinking** (`💭 thinking`, secondary) — the model's reasoning, streaming in
   as it thinks;
-- **tool** (`⚙ bash · run a shell command pytest -q`, primary) — the call's
-  declared intent in place of its arguments, and its output behind `ctrl+t`;
+- **tool** (`⚙ bash · check the tests still pass`, primary) — the account the
+  model gave the call, then the arguments the call was given (one row each,
+  folded past the first few until `enter` opens them), then the output behind
+  `ctrl+t`;
 - **output** (default) — the model's answer, rendered as **markdown** while it
   streams (Textual's own `Markdown` widget: headings, lists, links, fenced
   code); every line the model wrote stays its own line;
@@ -252,8 +266,8 @@ the follow. The prompt box starts at one row and grows with your text (wrapped
 rows count too) up to five, then scrolls inside itself so a long paste can't
 eat the transcript.
 
-By default a tool block is one line — the intent the tool declared — with the
-output held back behind a `… hidden — ctrl+t to show it` note. `ctrl+t`
+By default a tool block is one line — what the model said the call was for —
+with the output held back behind a `… hidden — ctrl+t to show it` note. `ctrl+t`
 (`/trace [on|off]` in line mode) flips the whole transcript, including what
 is already on screen, and errors are shown either way. The session log always
 keeps both, so nothing is lost by reading the short version.

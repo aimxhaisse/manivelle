@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import re
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,7 +17,7 @@ import pytest
 from manivelle import cli
 from manivelle.agent import Agent
 from manivelle.session import Session
-from manivelle.tools import Tool
+from manivelle.tools import IntentArg, Tool
 from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
 from pydantic import BaseModel
 
@@ -53,10 +54,11 @@ def _agent(directory: Path, chunks: list[list[Delta]] | None = None) -> Agent:
 
 class EchoArgs(BaseModel):
     text: str = ""
+    intent: IntentArg
 
 
 class Echo(Tool[EchoArgs]):
-    """A tool that declares its intent, so a call has a line to show."""
+    """A tool whose calls say what they are for, so a call has a line to show."""
 
     args_model = EchoArgs
     description = "Echo text back."
@@ -68,7 +70,8 @@ class Echo(Tool[EchoArgs]):
 
 def _tool_call_delta() -> Delta:
     """A streamed call to `Echo`, as it arrives from the provider."""
-    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments='{"text": "hi"}'))
+    arguments = {"text": "hi", "intent": {"what": "echo hi back", "where": "args.text"}}
+    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments=json.dumps(arguments)))
 
 
 def _plain(text: str) -> str:
@@ -146,9 +149,21 @@ def test_the_line_repl_shows_tool_output_only_with_the_trace(capsys: pytest.Capt
             asyncio.run(cli.line_repl(agent))
         printed = _plain(captured.getvalue())
         assert "tool trace on" in printed and "tool trace off" in printed
-        calls = printed.count("⚙ · echo hi")  # the one line each call gets, either way
+        calls = printed.count("⚙ echo · echo hi back hi")  # the account each call gets, either way
         outputs = printed.count("the output: hi")  # ... but the output only with the trace on
         assert calls == 2 and outputs == 1
+
+
+def test_print_event_shows_the_account_then_the_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    """The head is what the model said the call was for; the arguments are the
+    rows under it, and the account is not among them."""
+    from manivelle.types import ToolStarted
+
+    call = ToolCall(id="c1", name="echo", arguments=json.dumps({"text": "hi", "intent": {"what": "say it"}}))
+    with redirect_stdout(io.StringIO()) as captured:
+        cli.print_event(ToolStarted(call))
+    lines = _plain(captured.getvalue()).splitlines()
+    assert lines == ["⚙ echo · say it", "text=hi"]
 
 
 def test_print_event_holds_the_output_back_unless_asked(capsys: pytest.CaptureFixture[str]) -> None:

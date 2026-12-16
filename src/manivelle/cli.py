@@ -31,6 +31,7 @@ from .session import Session, SessionError, SessionInfo, latest_session, list_se
 from .tui import (
     HELP,
     Spinner,
+    details_of,
     format_call,
     fullscreen_repl,
     is_error_result,
@@ -157,25 +158,29 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
             if isinstance(event, TextDelta):
                 sys.stdout.write(event.text)
             elif isinstance(event, ToolStarted):
-                print(f"⚙ {format_call(event.call)}", file=sys.stderr)
+                print(f"⚙ {event.call.name} {format_call(event.call)}".rstrip(), file=sys.stderr)
     finally:
         await spinner.stop()
     print()
     print(f"{DIM}{stats_text(agent)}{RESET}", file=sys.stderr)
 
 
-def print_event(event: object, show_trace: bool = False) -> None:
+def print_event(event: object, show_trace: bool = False, tools: dict[str, Any] | None = None) -> None:
     """Print one agent event: the answer on stdout, everything else around it.
 
-    Tool output follows `show_trace` as it does in the TUI: one line per call
-    by default, the output too when the reader asked for the trace.
+    A call is its head — the account the model wrote — with the arguments it was
+    given under it, as in the TUI. The output follows `show_trace`: one line per
+    call by default, the output too when the reader asked for the trace.
     """
     if isinstance(event, TextDelta):
         sys.stdout.write(event.text)
     elif isinstance(event, ReasoningDelta):
         print(f"{DIM}{event.text}{RESET}", file=sys.stderr, end="")
     elif isinstance(event, ToolStarted):
-        print(f"⚙ {format_call(event.call)}")
+        head = format_call(event.call)
+        print(f"⚙ {event.call.name}{f' {head}' if head else ''}")
+        for line in details_of(event.call, tools or {}):
+            print(f"{DIM}{line}{RESET}")
     elif isinstance(event, ToolFinished):
         if show_trace or is_error_result(event.result):
             for line in result_lines(event.result):
@@ -253,7 +258,7 @@ async def line_repl(agent: Agent) -> None:
         try:
             async for event in agent.chat(text):
                 await spinner.stop()
-                print_event(event, show_trace)
+                print_event(event, show_trace, agent.tools)
         except (ProviderError, OSError) as exc:
             print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
         except KeyboardInterrupt:

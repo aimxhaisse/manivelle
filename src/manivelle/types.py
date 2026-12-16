@@ -31,10 +31,10 @@ def new_id() -> str:
 class ToolCall:
     """A tool invocation requested by the model.
 
-    `intent` is filled in by the agent after the call is assembled: the tool's
-    own one-line description of what it is doing and why, plus the argument it
-    acts on. It travels with the call to the UI (which shows it instead of the
-    raw trace) and into the session log (see `Agent._assistant_entry`).
+    `intent` is the account of the call, which the model wrote into the call's
+    own arguments and the tool reads out (`Tool.intent_of`): what it is for, and
+    the argument it is about. It travels with the call to the UI (which shows it
+    instead of the raw trace) and into the session log.
     """
 
     id: str
@@ -68,15 +68,17 @@ class ToolCall:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Intent:
-    """A tool's account of one call, in the shape the display wants.
+    """The account one call gives of itself: what it is about, and which argument.
 
-    `what` is the point, in the tool's own words ("read a file"), `where` the
-    argument that carries it ("args.path"), `value` that argument's content.
-    A tool declares the first two (`Tool.intent`); the agent fills in `value`
-    from the arguments of each call, so one declaration covers every use.
-    Frozen, because the same declaration is shared by every call.
+    The model writes both per call, in the `intent` argument of the tool it is
+    calling: `what` says the point in its own words ("read the tail of the log"),
+    `where` names the argument it is about ("args.path"), and the tool reads that
+    argument's content out of the call into `value`. `Tool.intent` is the
+    fallback for calls with no account of their own — an old log, a model that
+    skipped the field. Display-only: the account we fill in never goes back to
+    the model (see `session.provider_message`).
     """
 
     what: str = ""
@@ -88,11 +90,23 @@ class Intent:
         """The argument `where` names, without its `args.` prefix ("")."""
         return self.where[len("args.") :] if self.where.startswith("args.") else ""
 
+    def line(self) -> str:
+        """The one line for the transcript: `what`, with `value` behind it."""
+        return " ".join(part for part in (self.what.strip(), self.value.strip()) if part)
+
     def to_dict(self) -> dict[str, str]:
         return {"what": self.what, "where": self.where, "value": self.value}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Intent:
+    def from_dict(cls, data: Any) -> Intent:
+        """The account from a parsed `intent` argument, forgiving of what a
+        model writes there: a plain string is read as the `what` (the words are
+        the point), anything else without the shape falls to an empty account.
+        """
+        if isinstance(data, str):
+            return cls(what=data)
+        if not isinstance(data, dict):
+            return cls()
         return cls(
             what=str(data.get("what") or ""),
             where=str(data.get("where") or ""),
@@ -195,10 +209,10 @@ Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | Tu
 class ToolError(TypeError):
     """A tool is not shaped the way the harness needs it to be.
 
-    Raised when a tool is registered without declaring its `intent` — the
-    one line the transcript and the session log show for its calls. A
-    `TypeError`, so a plugin that hands over something that is not a usable
-    tool fails as that, and not as a silent fallback.
+    Raised when a registered tool can neither ask the model what a call of it is
+    for nor declare a fallback — the line the transcript shows for every call. A
+    `TypeError`, so a plugin that hands over something that is not a usable tool
+    fails as that, and not as a silent fallback.
     """
 
 

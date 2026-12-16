@@ -13,8 +13,17 @@ from pydantic import BaseModel
 
 from manivelle.agent import Agent
 from manivelle.session import Session, list_sessions
-from manivelle.tui import MAX_PROMPT_ROWS, Assistant, Block, ManivelleApp, PromptArea, PromptHistory, SessionPicker
-from manivelle.tools import Tool, ToolContext
+from manivelle.tui import (
+    MAX_PROMPT_ROWS,
+    Assistant,
+    Block,
+    ManivelleApp,
+    PromptArea,
+    PromptHistory,
+    SessionPicker,
+    details_of,
+)
+from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
 
 
@@ -36,6 +45,8 @@ class FakeProvider:
 
 class EchoArgs(BaseModel):
     text: str = ""
+    limit: int = 10  # a second argument, so a block has a row to fold
+    intent: IntentArg
 
 
 class Echo(Tool[EchoArgs]):
@@ -70,8 +81,9 @@ def _agent(tmp: Path, chunks: list[list[Delta]], tools: list | None = None) -> A
 
 
 def _call_delta(text: str) -> Delta:
-    """A streamed call to the `Echo` tool (the shape the agent assembles)."""
-    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments=json.dumps({"text": text})))
+    """A streamed call to the `Echo` tool, account included (the shape the agent assembles)."""
+    arguments = {"text": text, "intent": {"what": f"echo {text} back", "where": "args.text"}}
+    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments=json.dumps(arguments)))
 
 
 def _blocks(app: ManivelleApp, kind: str) -> list[Block]:
@@ -140,7 +152,7 @@ async def test_the_three_kinds_get_their_own_blocks() -> None:
                 [
                     Delta(reasoning="let me check"),
                     Delta(text="on it\n"),
-                    Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments='{"text": "hey"}')),
+                    _call_delta("hey"),
                 ],
                 [Delta(text="done")],
             ],
@@ -167,7 +179,7 @@ async def test_a_tool_block_shows_its_intent_and_hides_the_output() -> None:
             await _send(app, pilot, "go")
             tool = _blocks(app, "tool")[0]
             rendered = _block_text(tool)
-            assert "echo hey" in rendered  # the intent, in place of the arguments
+            assert "echo hey back" in rendered  # the model's account, in place of the arguments
             assert "echo: hey" not in rendered  # ... and the output is not drawn
             assert "hidden" in rendered  # but the reader is told what is behind it
 
@@ -491,3 +503,43 @@ async def test_the_picker_can_be_cancelled() -> None:
             await pilot.press("escape")
             await pilot.pause()
             assert app.chosen is None
+
+async def test_a_tool_block_folds_its_arguments_and_enter_opens_them() -> None:
+    """The head is the account and never repeats itself; the argument the head
+    did not show stays a row of its own, and enter opens the folded ones."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(
+            Path(tmp),
+            [
+                [
+                    Delta(
+                        tool_call=ToolCallDelta(
+                            index=0,
+                            id="c1",
+                            name="echo",
+                            arguments=json.dumps(
+                                {
+                                    "text": "hey",
+                                    "limit": 3,
+                                    "intent": {"what": "echo it back", "where": "args.text"},
+                                }
+                            ),
+                        )
+                    ),
+                    Delta(text="done"),
+                ],
+                [Delta(text="again")],
+            ],
+            tools=[Echo()],
+        )
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _send(app, pilot, "go")
+            tool = _blocks(app, "tool")[0]
+            assert details_of(tool.call, agent.tools) == ["limit=3"]  # the head's argument is not a row twice
+            assert "limit=3" in _block_text(tool)  # ... and that one row is on screen, without a marker
+            app._turn = None  # the turn above is this test's; entering below must not start another
+            await pilot.press("enter")  # nothing typed: enter opens the block, it does not send
+            await pilot.pause()
+            assert not tool.arguments_folded  # ... which is what happened
+            assert app._turn is None  # and the empty prompt sent nothing

@@ -4,11 +4,12 @@ A tool is a class subclassing `Tool[ArgsModel]` where `ArgsModel` is a
 pydantic model. The JSON schema sent to the model is generated from it, and
 arguments are validated before `run()` sees them.
 
-Every tool also declares an `Intent`: the point of a call of it, in the
-tool's own words (`what`), and the argument the call is about (`where`). The
-agent fills the argument's value in per call (`Tool.intent_of`), logs it with
-the call, and the UI shows it in place of the raw trace — so a session can be
-read without replaying its tool output.
+A tool also says what each of its calls is for, and the model does the saying:
+an `intent: IntentArg` field on the argument model (`Tool.intent_field` names
+it) reaches the model as an argument of the tool, carrying the account it gives
+of the call it asks for (`Intent`: `what` and `where`). `Tool.execute` takes it
+out of the arguments, reads the argument it names into `value`, and shows it in
+place of the raw trace — so a session can be read without replaying its output.
 
 Contents: `ToolContext` (the cwd and path resolution a tool gets besides its
 arguments), the `Tool` base class (spec generation, validation, `run`), and
@@ -24,16 +25,35 @@ import os
 import re
 import signal
 from abc import ABC, abstractmethod
-from dataclasses import replace
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field, WithJsonSchema
 
 from .types import Intent, ToolCall
 
 MAX_OUTPUT = 50_000  # characters of tool output fed back to the model
+ACCOUNT_FIELD = "intent"  # the argument the account of a call is written into
+INTENT_HINT = (
+    "What this call is for, in one line for a reader — not a restatement of the tool. "
+    "A JSON object: what the call is about in your own words, and which argument of it "
+    'carries that point as "args.<field>". '
+    'Example: {"what": "read the tail of the log", "where": "args.path"}'
+)
+# The account as the model sees it: an object, not our dataclass and its internals.
+# The `what` alone in a string is accepted (read as the account) — a misspelling
+# of the shape is display trivia, not a reason to fail the call it describes.
+def _lenient_intent(value: Any) -> Any:
+    return value if isinstance(value, Intent) else Intent.from_dict(value)
+
+
+IntentArg = Annotated[
+    Intent,
+    BeforeValidator(_lenient_intent),
+    WithJsonSchema({"type": "object", "description": INTENT_HINT}),
+]
 
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
 
@@ -50,24 +70,33 @@ class ToolContext:
 
 
 class Tool(Generic[ArgsT], ABC):
-    """Base class for tools. Subclasses set `args_model`, `description`, and
-    `intent`, implement `run`, and are done.
+    """Base class for tools. Subclasses set `args_model` and `description`,
+    implement `run`, and ask for the account of a call — `intent: IntentArg`
+    on the argument model (`asks_for_an_account` checks it is there).
 
-    `intent` is the tool's one line for a call: `Intent(what=..., where=...)`,
-    where `what` is the point in the tool's own words and `where` the argument
-    it operates on, named `"args.<field>"`. The argument's value is filled in
-    per call (`Tool.intent_of`). That line is what the transcript and the
-    session log show in place of the raw trace; the value stays out of the
-    model's request, which is none of its business.
+    The model fills that field in per call, so the line the transcript shows is
+    its own account of *this* call — what it is about, and the argument it is
+    about (`where`) — and not a label the tool stamped on every use of itself.
+    `execute` reads the argument `where` names into the call's `Intent.value`.
 
-    `intent` is mandatory — `Agent.register_tool` refuses a tool that does not
-    declare one (`ToolError`), plugins included. `where` is optional: plenty of
-    points (a command, a search) are not about one argument.
+    `intent` is the fallback for calls that arrive without an account (a model
+    that skipped the field, a log stored before there was one); a tool with
+    neither shows its raw arguments. None of it goes back to the model.
     """
 
     args_model: ClassVar[type[ArgsT]]
     description: ClassVar[str] = ""
-    intent: ClassVar[Intent] = Intent()  # the declaration; empty means "nothing to say"
+    intent: ClassVar[Intent] = Intent()  # the fallback, for calls with no account of their own
+    intent_field: ClassVar[str] = ACCOUNT_FIELD
+
+    @classmethod
+    def asks_for_an_account(cls) -> bool:
+        """Does this tool's argument model carry the account of a call?
+
+        It is the field the model writes the line into, so a tool without one
+        and without a declared fallback has nothing to show for its calls.
+        """
+        return cls.intent_field in cls.args_model.model_fields
 
     @property
     def name(self) -> str:
@@ -75,30 +104,44 @@ class Tool(Generic[ArgsT], ABC):
 
     def spec(self) -> dict[str, Any]:
         """OpenAI-style function spec for the model request."""
+        schema = self.args_model.model_json_schema()
+        schema["properties"].setdefault(self.intent_field, {"type": "object", "description": INTENT_HINT})
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.args_model.model_json_schema(),
+                "parameters": schema,
             },
         }
 
     async def execute(self, call: ToolCall, ctx: ToolContext) -> str:
+        call.intent = self.intent_of(call)  # read before validating: a call that fails has to show its line too
         args = self.args_model.model_validate(call.parsed)
         return await self.run(args, ctx)
 
     def intent_of(self, call: ToolCall) -> Intent:
-        """The declared intent of this call, with its value read out of the arguments.
+        """The account of this call as the transcript wants it: the model's own
+        words, with the argument they name read out of the call into `value`.
 
-        The declaration says which argument carries the point; this reads it.
-        A field that is not there (a tool called with junk arguments) yields an
-        empty value rather than an error — a broken call should show as broken,
-        not raise in the middle of the transcript.
+        The account is read from the arguments by `intent_field`, so a tool whose
+        argument model has no such field, and a model that skipped it, both land
+        on the tool's declaration — a line is still there to show either way.
         """
-        declared = self.intent
-        field = declared.field
-        return replace(declared, value=one_line(str(call.parsed.get(field) or "")))
+        account = Intent.from_dict(call.parsed.get(self.intent_field) or {})
+        if not account.what.strip():
+            return self.intent  # nothing said: the tool's own words stand for the call
+        return replace(account, value=one_line(str(call.parsed.get(account.field) or "")))
+
+    def details(self, call: ToolCall) -> list[str]:
+        """What the call asked for, one line per argument, the account aside.
+
+        The second line of a tool block: the first says what the call is for,
+        this one says what it was given. The account itself is not among them —
+        it is the line above — and neither are the arguments already shown.
+        """
+        shown = {self.intent_field, call.intent.field if call.intent else ""}
+        return [f"{key}={one_line(value)}" for key, value in call.parsed.items() if key not in shown]
 
     @abstractmethod
     async def run(self, args: ArgsT, ctx: ToolContext) -> str: ...
@@ -147,6 +190,7 @@ async def _kill_group(process: asyncio.subprocess.Process) -> None:
 class BashArgs(BaseModel):
     command: str = Field(description="Shell command to execute.")
     timeout: int = Field(default=120, description="Timeout in seconds.")
+    intent: IntentArg = Intent()  # the account of the call, in the model's words
 
 
 class Bash(Tool[BashArgs]):
@@ -181,6 +225,7 @@ class ReadArgs(BaseModel):
     path: str = Field(description="File path, relative to the working directory or absolute.")
     offset: int = Field(default=1, description="First line to read (1-indexed).")
     limit: int = Field(default=2000, description="Maximum number of lines.")
+    intent: IntentArg = Intent()  # the account of the call, in the model's words
 
 
 class Read(Tool[ReadArgs]):
@@ -206,6 +251,7 @@ class Read(Tool[ReadArgs]):
 class WriteArgs(BaseModel):
     path: str = Field(description="File path to write.")
     content: str = Field(description="Full file content.")
+    intent: IntentArg = Intent()  # the account of the call, in the model's words
 
 
 class Write(Tool[WriteArgs]):
@@ -228,6 +274,7 @@ class EditArgs(BaseModel):
     path: str = Field(description="File path to edit.")
     old_text: str = Field(description="Exact text to replace; must appear exactly once.")
     new_text: str = Field(description="Replacement text.")
+    intent: IntentArg = Intent()  # the account of the call, in the model's words
 
 
 class Edit(Tool[EditArgs]):
