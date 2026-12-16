@@ -16,7 +16,9 @@ import pytest
 from manivelle import cli
 from manivelle.agent import Agent
 from manivelle.session import Session
-from manivelle.types import Delta
+from manivelle.tools import Tool
+from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
+from pydantic import BaseModel
 
 
 class FakeProvider:
@@ -47,6 +49,26 @@ def _stored_session(directory: Path) -> Session:
 def _agent(directory: Path, chunks: list[list[Delta]] | None = None) -> Agent:
     provider = FakeProvider(chunks or [])
     return Agent(provider, cwd=directory, tools=[], session=Session.create(directory / ".manivelle" / "sessions"))
+
+
+class EchoArgs(BaseModel):
+    text: str = ""
+
+
+class Echo(Tool[EchoArgs]):
+    """A tool that declares its intent, so a call has a line to show."""
+
+    args_model = EchoArgs
+    description = "Echo text back."
+    intent = Intent(what="echo", where="args.text")
+
+    async def run(self, args: EchoArgs, ctx: Any) -> str:
+        return f"the output: {args.text}"
+
+
+def _tool_call_delta() -> Delta:
+    """A streamed call to `Echo`, as it arrives from the provider."""
+    return Delta(tool_call=ToolCallDelta(index=0, id="c1", name="echo", arguments='{"text": "hi"}'))
 
 
 def _plain(text: str) -> str:
@@ -106,6 +128,43 @@ def test_an_unknown_resume_id_is_reported(capsys: pytest.CaptureFixture[str]) ->
         ):
             asyncio.run(cli.line_repl(agent))
         assert "no session matching" in _plain(errors.getvalue())  # notices go to stderr
+
+
+def test_the_line_repl_shows_tool_output_only_with_the_trace(capsys: pytest.CaptureFixture[str]) -> None:
+    """/trace is the line REPL's own copy of the toggle: one line per call
+    until it is on, the output too once it is."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        agent = Agent(
+            FakeProvider([[Delta(text="done\n"), _tool_call_delta()], [Delta(text="done\n")]] * 2),
+            cwd=directory,
+            tools=[Echo()],
+            session=Session.create(directory / ".manivelle" / "sessions"),
+        )
+        stdin = io.StringIO("/trace on\nfirst\n/trace off\nsecond\n/exit\n")
+        with redirect_stdout(io.StringIO()) as captured, _stdin(stdin):
+            asyncio.run(cli.line_repl(agent))
+        printed = _plain(captured.getvalue())
+        assert "tool trace on" in printed and "tool trace off" in printed
+        calls = printed.count("⚙ · echo hi")  # the one line each call gets, either way
+        outputs = printed.count("the output: hi")  # ... but the output only with the trace on
+        assert calls == 2 and outputs == 1
+
+
+def test_print_event_holds_the_output_back_unless_asked(capsys: pytest.CaptureFixture[str]) -> None:
+    """The helper, on its own: same rule as the REPL."""
+    from manivelle.types import ToolFinished
+
+    event = ToolFinished(call=ToolCall(id="c1", name="bash", arguments="{}"), result="the output")
+    with redirect_stdout(io.StringIO()) as captured:
+        cli.print_event(event)
+    assert captured.getvalue() == ""
+    with redirect_stdout(io.StringIO()) as captured:
+        cli.print_event(event, show_trace=True)
+    assert "the output" in captured.getvalue()
+    with redirect_stdout(io.StringIO()) as captured:
+        cli.print_event(ToolFinished(call=event.call, result="Error: boom"))
+    assert "Error: boom" in captured.getvalue()  # errors are never hidden
 
 
 class _stdin:

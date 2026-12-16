@@ -21,7 +21,7 @@ from manivelle import (
     TurnDone,
 )
 from manivelle.tools import Tool, ToolContext
-from manivelle.types import Compacted, Usage
+from manivelle.types import Compacted, Intent, Usage
 from pydantic import BaseModel, Field
 
 
@@ -32,6 +32,7 @@ class EchoArgs(BaseModel):
 class Echo(Tool[EchoArgs]):
     args_model = EchoArgs
     description = "Echo text back."
+    intent = Intent(what="echo", where="args.text")
 
     async def run(self, args: EchoArgs, ctx: ToolContext) -> str:
         return f"echo: {args.text}"
@@ -100,6 +101,38 @@ def _tc(index: int, id: str | None, name: str | None, arguments: str | None) -> 
     from manivelle.types import ToolCallDelta
 
     return Delta(tool_call=ToolCallDelta(index=index, id=id, name=name, arguments=arguments))
+
+
+def test_a_call_travels_with_its_one_line_intent(tmp_path: Path) -> None:
+    """The tool says what a call of it is for; the agent attaches that to the
+    call, so the UI and the log can show a line instead of the raw arguments."""
+    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "hey"}')], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "go")
+    started = next(e for e in events if isinstance(e, ToolStarted))
+    assert started.call.intent == Intent(what="echo", where="args.text", value="hey")
+
+
+def test_the_intent_is_logged_and_never_sent_back(tmp_path: Path) -> None:
+    """It is for the reader, not the model: the log keeps it, the request drops it."""
+    provider = FakeProvider([[_tc(0, "c1", "echo", '{"text": "hey"}')], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "go")
+    logged = agent.session.entries[1].message["tool_calls"][0]
+    assert logged["intent"] == {"what": "echo", "where": "args.text", "value": "hey"}
+    assert "intent" not in json.dumps(agent.session.messages())  # the model never sees it
+
+
+def test_an_unknown_tool_call_keeps_no_intent(tmp_path: Path) -> None:
+    """No tool by that name means nothing to ask; the arguments stand for it."""
+    # one stream, two indices: a call the agent has no tool for, next to a real one
+    provider = FakeProvider(
+        [[_tc(0, "c1", "nope", '{"a": 1}'), _tc(1, "c2", "echo", '{"text": "hi"}')], [Delta(text="ok")]]
+    )
+    agent = make_agent(tmp_path, provider)
+    collect(agent, "go")
+    calls = {call["name"]: call for call in agent.session.entries[1].message["tool_calls"]}
+    assert calls["nope"].get("intent") is None and calls["echo"].get("intent")
 
 
 def test_unknown_tool_returns_error_message(tmp_path: Path) -> None:
@@ -315,13 +348,14 @@ def test_async_plugin_setup_is_awaited(tmp_path: Path) -> None:
 
     plugin = tmp_path / "async_plugin.py"
     plugin.write_text(
-        "from manivelle import Agent, Tool, ToolContext\n"
+        "from manivelle import Agent, Intent, Tool, ToolContext\n"
         "from pydantic import BaseModel\n"
         "class A(BaseModel):\n"
         "    pass\n"
         "class Late(Tool[A]):\n"
         "    args_model = A\n"
         "    description = 'late'\n"
+        "    intent = Intent(what='say late')\n"
         "    async def run(self, args: A, ctx: ToolContext) -> str:\n"
         "        return 'ok'\n"
         "async def setup(agent: Agent) -> None:\n"
@@ -352,6 +386,31 @@ def test_sync_loader_rejects_async_setup(tmp_path: Path) -> None:
         assert "setup_plugin" in str(exc)  # points at the async way
     else:
         raise AssertionError("expected ImportError for async setup via sync loader")
+
+
+def test_a_plugin_tool_without_an_intent_is_refused(tmp_path: Path) -> None:
+    """The rule reaches plugins: they register through `Agent.register_tool`,
+    so a tool that says nothing about itself fails there, by name."""
+    from manivelle import ToolError, load_plugin
+
+    plugin = tmp_path / "silent_plugin.py"
+    plugin.write_text(
+        "from manivelle import Agent, Tool, ToolContext\n"
+        "from pydantic import BaseModel\n"
+        "class A(BaseModel):\n"
+        "    pass\n"
+        "class Silent(Tool[A]):\n"
+        "    args_model = A\n"
+        "    description = 'says nothing'\n"
+        "    async def run(self, args: A, ctx: ToolContext) -> str:\n"
+        "        return 'ok'\n"
+        "def setup(agent: Agent) -> None:\n"
+        "    agent.register_tool(Silent())\n"
+    )
+    agent = make_agent(tmp_path, FakeProvider([]))
+    with pytest.raises(ToolError, match="Silent declares no intent"):
+        load_plugin(agent, plugin)
+    assert "silent" not in agent.tools
 
 
 def test_the_session_document_carries_the_run(tmp_path: Path) -> None:

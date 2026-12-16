@@ -1,12 +1,12 @@
-"""The display helpers shared by the TUI and line mode: the tool-call
-summary, the bounded result preview, and the stats line."""
+"""The display helpers shared by the TUI and line mode: the one line a tool
+call gets, the bounded result preview, and the stats line."""
 
 from __future__ import annotations
 
 from manivelle.agent import Agent
 from manivelle.session import Session
-from manivelle.tui import format_call, is_error_result, result_lines, stats_text
-from manivelle.types import ToolCall
+from manivelle.tui import format_call, is_error_result, result_lines, stats_text, trace_notice
+from manivelle.types import Intent, ToolCall
 
 
 class SilentProvider:
@@ -76,3 +76,27 @@ def test_stats_line_carries_the_run(tmp_path) -> None:
     line = stats_text(agent)
     assert "1.5k" in line and "250" in line and "25%" in line
     assert "3 turns" in line and "2 tools" in line
+
+def test_a_call_with_an_intent_shows_the_intent() -> None:
+    """The tool's own line for the call, not the JSON it was called with."""
+    call = _call("read", '{"path": "src/x.py", "limit": 50}')
+    call.intent = Intent(what="read a file", where="args.path", value="src/x.py")
+    assert format_call(call) == "· read a file src/x.py"
+
+
+def test_a_call_without_an_intent_still_shows_something() -> None:
+    """A stored log from before intents, or a tool the agent does not have:
+    the arguments stand in, so the block is never blank."""
+    assert format_call(_call("read", '{"path": "src/x.py"}')) == "· path=src/x.py"
+
+
+def test_an_intent_without_a_value_is_still_a_line() -> None:
+    """Some points need no argument (a command, a search): what alone reads fine."""
+    call = _call("search", '{"pattern": "TODO"}')
+    call.intent = Intent(what="search the tree")
+    assert format_call(call) == "· search the tree"
+
+
+def test_the_trace_toggle_says_which_way_it_went() -> None:
+    assert trace_notice(True) == "tool trace on: output shown"
+    assert trace_notice(False) == "tool trace off: intents only"
