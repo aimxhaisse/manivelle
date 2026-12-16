@@ -17,10 +17,8 @@ src/manivelle/
   tools.py      Tool[ArgsModel] base + built-ins: bash, read, write, edit
   agent.py      the agent loop + plugin hook surface
   plugins.py    plugin loading & discovery
-  markdown.py   incremental markdown → ANSI renderer (shared by TUI & line mode)
-  ansi.py       colors, display-width math, truncation
-  tui.py        full-screen TUI: Textual app + the agent-event pipeline
-  banner.py     the MOTD wordmark and its type-out intro
+  ansi.py       colors for the plain terminal (print mode, line REPL)
+  tui.py        full-screen TUI: Textual app, transcript blocks, prompt box
   cli.py        argument parsing, print mode, line-mode REPL
 ```
 
@@ -93,23 +91,20 @@ Resuming restores the whole conversation: the model sees the earlier messages,
 the accounting continues where it left off, and the transcript is replayed —
 prose, thoughts, and tool output — so a resumed session opens with its own
 history instead of a blank screen. `/resume [id]` does the same inside a running
-session (it replaces what's on screen, so nothing is duplicated), and `/stats`
-shows which document you're in.
+session (it replaces what's on screen, so nothing is duplicated), and the header
+names the document you're in.
 
 Older sessions live on as `.jsonl` logs; they're read as-is and upgraded to the
 document format on the first write. Reasoning is stored for the transcript but
 never sent back to the model.
 
 The REPL shows a loading spinner while waiting, and a stats line after each
-turn: tokens sent/received, throughput (tok/s of the last request and the
-session average), current context size vs. window, turns, tool calls, and the
-total model time. Rates are measured over request time only — time spent
-waiting for you at the prompt does not count.
+turn: tokens sent/received, current context size vs. window, turns, and tool
+calls.
 
 `tokens sent` is the sum of every request's `prompt_tokens`, i.e. all the
 input the model actually processed — the context is re-sent on each turn, so
-it grows super-linearly by design. The cached share is shown next to it
-(`(40% cached)`) when the endpoint reports one; `/nocache` hides it.
+it grows super-linearly by design.
 
 ## Context & auto-compaction
 
@@ -196,38 +191,41 @@ class Provider(Protocol):
 ## The TUI
 
 Full-screen on a terminal (line mode when piped), built on
-[Textual](https://textual.textualize.io): status bar on top with live stats
-and a context block-meter, scrolling conversation body, and a prompt box at
-the bottom that grows with your text. Textual handles the terminal plumbing
-(alt screen, raw keys, bracketed paste, mouse scrolling, word wrapping);
-`tui.py` keeps only the agent-event pipeline (markdown streaming, thoughts/
-recap blocks) and the wiring. The body renders the model's **markdown** as it
-streams: headings, **bold**/*italic*/`code`, bullet & numbered lists
-(`- [ ]` checkboxes too), blockquotes, links, horizontal rules, syntax-
-highlighted fenced code, and column-aligned pipe tables. Tool calls show as
-`⚙ bash · <command>` with a bounded, gutter-styled preview of their output
-(errors in red). The renderer is incremental, so streaming text and tool
-blocks always keep their order and never double-space; wrapping at the real
-terminal width is the transcript widget's job, not the pipeline's.
+[Textual](https://textual.textualize.io): a stats header on top (model, session
+id, tokens, context %, turns, tool calls), a scrolling transcript, and a prompt
+box at the bottom that grows with your text. Textual handles the terminal
+plumbing (alt screen, raw keys, bracketed paste, mouse scrolling, word
+wrapping); `tui.py` only turns agent events into widgets.
+
+The transcript is a stack of blocks, one per event kind, all sharing the same
+shape — a left border tinted by kind — so the eye sorts them at a glance:
+
+- **user** (`❯`, accent) — what you sent;
+- **thinking** (`💭 thinking`, secondary) — the model's reasoning, streaming in
+  as it thinks;
+- **tool** (`⚙ bash · <command>`, primary) — the call and its output, bounded
+  and colored by error;
+- **output** (default) — the model's answer, rendered as **markdown** while it
+  streams (Textual's own `Markdown` widget: headings, lists, links, fenced
+  code); every line the model wrote stays its own line;
+- **notices** (warning/error) — compaction, errors, command output.
 
 | key | action |
 |---|---|
 | `enter` | send |
 | `ctrl+j` | newline (multi-line messages) |
-| `ctrl+a` / `ctrl+e` | start / end of the whole prompt (`Home`/`End`: line-local) |
-| `up` / `down` | prompt history (at the buffer edges) |
-| `backspace` / `delete` / `ctrl+w` / `alt+...` | edit (stock Textual `TextArea`) |
+| `ctrl+p` / `ctrl+n` | prompt history |
+| `ctrl+a` / `ctrl+e` | start / end of the line (stock `TextArea` emacs keys) |
+| `ctrl+k` / `ctrl+w` / `ctrl+u` | kill to end / word / start (stock `TextArea`) |
 | `ctrl+z` / `ctrl+y` | undo / redo |
 | `ctrl+c` | interrupt the agent / clear the prompt |
 | `ctrl+d` | quit |
 | mouse wheel | scroll the conversation back / forward |
 
 The transcript follows the tail while new output arrives, and scrolling up
-parks the view so it is not yanked back. Textual re-arms the follow only from
-a scrollbar *drag*, so wheeling back down to the bottom needs one scroll to
-re-attach (see the note in `tests/test_tui.py`). The prompt box starts at one
-row and grows with your text — wrapped
-rows count too — up to five, then scrolls inside itself so a long paste can't
+parks the view so it is not yanked back — scrolling back to the bottom resumes
+the follow. The prompt box starts at one row and grows with your text (wrapped
+rows count too) up to five, then scrolls inside itself so a long paste can't
 eat the transcript.
 
 You can keep typing while the agent works (anything you send queues until
@@ -235,24 +233,13 @@ the turn ends); `ctrl+c` interrupts and repairs the session (dangling tool
 calls get an "interrupted" result). Multi-line pastes arrive via bracketed
 paste and land in the prompt intact.
 
-REPL commands: `/help`, `/tools`, `/stats`, `/nocache`, `/new` (fresh session + fresh stats), `/resume [id]` (pick up a stored session), `/exit`.
-
-### The MOTD
-
-The startup block is a figlet-style wordmark that yields the screen to the
-transcript as soon as you type. The word types itself out once, left to right,
-then stays as a finished picture; the **glyphs never change** — only color
-moves over the fixed artwork, because recoloring characters into shade blocks
-(`░▒▓█`) turns the word into unreadable mush. There's one banner, not a menu:
-no flag, no env var, no config key.
-
-The compact wordmark is drawn at every width (the big one only appears above
-120 columns); below ~30 columns there's no art at all.
+REPL commands: `/help`, `/tools`, `/new` (fresh session + fresh stats),
+`/resume [id]` (pick up a stored session), `/exit`.
 
 ## Tests
 
 ```bash
-pip install pytest && pytest
+pip install -e '.[dev]' && pytest
 ```
 
 The test suite drives the full loop against a fake provider — no network.

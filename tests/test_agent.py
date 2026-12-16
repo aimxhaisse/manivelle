@@ -171,41 +171,13 @@ def test_session_persistence_round_trip(tmp_path: Path) -> None:
     assert [m["content"] for m in reloaded.messages()] == ["hello", "hi"]
 
 
-def test_throughput_rates_are_measured(tmp_path: Path) -> None:
-    # Rates come from wall-clock time around the request, so a slow fake
-    # provider yields finite rates (and no division by zero).
-    async def slow_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
-        await asyncio.sleep(0.02)
-        yield Delta(text="hi", usage=Usage(prompt_tokens=400, completion_tokens=40))
-
-    provider = FakeProvider([])
-    provider.stream = slow_stream  # type: ignore[method-assign]
-    agent = make_agent(tmp_path, provider)
-    collect(agent, "x")
-
-    assert agent.stats.request_seconds > 0
-    assert agent.stats.request_out_tps == 40 / agent.stats.request_seconds
-    assert agent.stats.request_in_tps == 400 / agent.stats.request_seconds
-    # One request so far: the session average equals that request's rate.
-    assert agent.stats.avg_out_tps == agent.stats.request_out_tps
-    assert agent.stats.avg_in_tps == agent.stats.request_in_tps
-
-    # A second request: elapsed grows, the last-request rate is per-request,
-    # while the averages stay cumulative over both.
-    collect(agent, "y")
-    last, total = agent.stats.request_seconds, agent.stats.elapsed
-    assert total >= last and total > 0
-    assert agent.stats.request_out_tps == 40 / last
-    assert agent.stats.avg_out_tps == agent.stats.completion_tokens / total
-
-
-def test_stats_reset_clears_rates(tmp_path: Path) -> None:
+def test_stats_reset_clears_the_counters(tmp_path: Path) -> None:
     provider = FakeProvider([[Delta(text="hi", usage=Usage(prompt_tokens=10, completion_tokens=2))]])
     agent = make_agent(tmp_path, provider)
     collect(agent, "x")
     agent.stats.reset()
-    assert agent.stats.prompt_tokens == 0 and agent.stats.elapsed == 0
-    assert agent.stats.avg_in_tps == agent.stats.avg_out_tps == 0.0
+    assert agent.stats.prompt_tokens == 0
+    assert agent.stats.completion_tokens == 0 and agent.stats.turns == 0
 
 
 def test_cached_tokens_are_not_double_counted(tmp_path: Path) -> None:
@@ -216,8 +188,6 @@ def test_cached_tokens_are_not_double_counted(tmp_path: Path) -> None:
     collect(agent, "x")
     assert agent.stats.prompt_tokens == 100
     assert agent.stats.cached_tokens == 80
-    # ... and the input rate covers the whole request, not just the fresh part.
-    assert agent.stats.request_in_tps == 100 / agent.stats.request_seconds
 
 
 def test_separately_reported_cache_tokens_are_added(tmp_path: Path) -> None:
@@ -228,7 +198,6 @@ def test_separately_reported_cache_tokens_are_added(tmp_path: Path) -> None:
     collect(agent, "x")
     assert agent.stats.prompt_tokens == 100
     assert agent.stats.cached_tokens == 80
-    assert agent.stats.request_in_tps == 100 / agent.stats.request_seconds
 
 
 def test_no_cache_reporting_leaves_totals_untouched(tmp_path: Path) -> None:
@@ -292,7 +261,10 @@ def test_new_session_starts_a_fresh_log(tmp_path: Path) -> None:
     agent = make_agent(tmp_path, provider)
     collect(agent, "hello")
     old_path = agent.session.path
-    run_command(agent, lambda line: None, "/new")
+
+    async def noop(line: str) -> None: ...
+
+    asyncio.run(run_command(agent, noop, "/new"))
     assert agent.session.path != old_path
     assert agent.session.entries == []
     assert agent.stats.turns == 0
