@@ -231,7 +231,8 @@ def provider_message(message: dict[str, Any]) -> dict[str, Any]:
     """A stored message as the provider should see it: no transcript-only fields.
 
     `reasoning` and each call's `intent` are for the reader — a restored
-    transcript still shows them, the model gets neither.
+    transcript still shows them, the model gets neither (the `intent` we add to
+    a logged call; the account the model itself wrote is part of `arguments`).
     """
     stripped = {key: value for key, value in message.items() if key != "reasoning"}
     if calls := stripped.get("tool_calls"):

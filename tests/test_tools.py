@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from manivelle.tools import Bash, BashArgs, Edit, EditArgs, Read, ReadArgs, Tool, ToolContext
-from manivelle.tui import format_call
+from manivelle.tools import Bash, BashArgs, Edit, EditArgs, IntentArg, Read, ReadArgs, Tool, ToolContext
+from manivelle.tui import details_of, format_call
 from manivelle.types import Intent, ToolCall
 
 
@@ -108,24 +108,36 @@ def test_read_numbers_its_lines(tmp_path: Path) -> None:
     assert "1 | one" in output and "3 | three" in output
 
 
-def test_every_builtin_says_what_a_call_is_for() -> None:
-    """The transcript shows the intent instead of the trace, so each built-in
-    has to declare the point of its calls and the argument they are about."""
+def test_every_builtin_asks_for_the_accounts_of_its_calls() -> None:
+    """The transcript shows the model's account of a call instead of the trace,
+    so each built-in asks for one — and declares what to show when it is skipped."""
     from manivelle.tools import DEFAULT_TOOLS
 
-    declared = {tool.name: (tool.intent.what, tool.intent.field) for tool in DEFAULT_TOOLS}
-    assert declared["bash"] == ("run a shell command", "command")
-    assert declared["read"] == ("read a file", "path")
-    assert declared["write"] == ("write a file", "path")
-    assert declared["edit"] == ("edit a file", "path")
+    for tool in DEFAULT_TOOLS:
+        assert tool.intent_field in tool.args_model.model_fields, tool.name  # asked for
+        assert tool.intent.what and tool.intent.field, tool.name  # and a fallback for it
+
+    asked = {tool.name: tool.intent.field for tool in DEFAULT_TOOLS}
+    assert asked == {"bash": "command", "read": "path", "write": "path", "edit": "path"}
 
 
 def test_the_intent_carries_the_argument_it_names() -> None:
-    """`where` names an argument, `intent_of` reads that argument out of the call."""
-    call = ToolCall(id="c1", name="read", arguments='{"path": "src/x.py", "limit": 50}')
+    """`where` names an argument; the account's words are the model's, the value
+    is read out of the call."""
+    call = ToolCall(
+        id="c1",
+        name="read",
+        arguments='{"path": "src/x.py", "intent": {"what": "check the imports", "where": "args.path"}}',
+    )
     intent = Read().intent_of(call)
-    assert intent.what == "read a file" and intent.field == "path"
-    assert intent.value == "src/x.py"  # the value comes from the call, not the declaration
+    assert intent.what == "check the imports" and intent.field == "path"
+    assert intent.value == "src/x.py"  # ... the value comes from the call, not the account
+
+
+def test_a_call_without_an_account_shows_the_tools_own_line() -> None:
+    """A model that skips the field still gets a line: the tool's declaration."""
+    intent = Read().intent_of(ToolCall(id="c1", name="read", arguments='{"path": "src/x.py"}'))
+    assert intent.what == "read a file" and intent.value == ""  # nothing named: nothing read
 
 
 def test_a_missing_field_is_no_error() -> None:
@@ -134,8 +146,27 @@ def test_a_missing_field_is_no_error() -> None:
     assert intent.what == "run a shell command" and intent.value == ""
 
 
+def test_an_account_written_as_a_plain_string_is_the_what() -> None:
+    """Models sometimes skip the object shape and write the words themselves;
+    those words are the account, not a crash."""
+    intent = Bash().intent_of(
+        ToolCall(id="c1", name="bash", arguments='{"command": "git status", "intent": "check the tree"}')
+    )
+    assert intent.what == "check the tree" and intent.value == ""  # no field named, nothing read
+
+
+def test_an_account_of_an_unreadable_shape_falls_to_the_tools_line() -> None:
+    """A list or a number says nothing: the tool's declaration stands for it."""
+    for junk in ('{"intent": ["check"]}', '{"intent": 7}'):
+        assert Bash().intent_of(ToolCall(id="c1", name="bash", arguments=junk)).what == "run a shell command"
+
+
 def test_a_multiline_command_stays_one_line() -> None:
-    call = ToolCall(id="c1", name="bash", arguments='{"command": "echo a\\necho b"}')
+    call = ToolCall(
+        id="c1",
+        name="bash",
+        arguments='{"command": "echo a\\necho b", "intent": {"what": "check it", "where": "args.command"}}',
+    )
     assert "\n" not in Bash().intent_of(call).value
 
 
@@ -152,21 +183,42 @@ class Bare(Tool[BareArgs]):
         return ""
 
 
-def test_a_tool_with_no_intent_cannot_be_registered() -> None:
-    """The intent is mandatory, and `register_tool` is where that is kept:
-    a tool with nothing to say would show a trace it cannot explain."""
+def test_a_tool_that_cannot_say_what_it_does_is_refused() -> None:
+    """Every tool has to be able to show what a call of it is for — asked of the
+    model or declared by the tool — and `register_tool` is where that is kept."""
     from manivelle import ToolError
     from manivelle.agent import Agent
 
     with tempfile.TemporaryDirectory() as tmp:
         agent = Agent(_SilentProvider(), cwd=Path(tmp), tools=[])
-        with pytest.raises(ToolError, match="Bare declares no intent"):
+        with pytest.raises(ToolError, match="Bare cannot say what a call of it is for"):
             agent.register_tool(Bare())
         assert "bare" not in agent.tools  # and it did not get in anyway
 
 
-def test_a_blank_intent_counts_as_none() -> None:
-    """`what="   "` is not a declaration; the check is of the words, not the field."""
+def test_a_tool_that_asks_for_the_account_is_enough() -> None:
+    """The account field alone qualifies a tool: the model writes the line."""
+
+    class AskingArgs(BaseModel):
+        thing: str = "x"
+        intent: IntentArg
+
+    class Asking(Tool[AskingArgs]):
+        args_model = AskingArgs
+
+        async def run(self, args: AskingArgs, ctx: ToolContext) -> str:  # pragma: no cover
+            return ""
+
+    from manivelle.agent import Agent
+
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = Agent(_SilentProvider(), cwd=Path(tmp), tools=[])
+        agent.register_tool(Asking())
+        assert "asking" in agent.tools
+
+
+def test_a_blank_fallback_is_not_a_declaration() -> None:
+    """`what="   "` says nothing; the check is of the words, not of the field."""
     from manivelle import ToolError
 
     class Blank(Bare):
@@ -180,9 +232,14 @@ def test_a_blank_intent_counts_as_none() -> None:
             agent.register_tool(Blank())
 
 
-def test_an_undeclared_intent_still_reads_as_something() -> None:
+def test_a_call_no_tool_can_explain_gets_no_head() -> None:
     """Registration is the gate, but a call the agent has no tool for (an
-    unknown name, a stored log) still renders: its arguments, as before."""
+    unknown name, a stored log) still renders: its name, its arguments, and the
+    account the model wrote if it wrote one."""
     call = ToolCall(id="c1", name="nope", arguments='{"thing": "y"}')
     assert Bare().intent_of(call) == Intent()  # nothing declared, nothing invented
-    assert format_call(call) == "· thing=y"
+    assert format_call(call) == ""  # ... so the block is the arguments, not a fake account
+    assert details_of(call, {}) == ["thing=y"]
+
+    with_account = ToolCall(id="c2", name="nope", arguments='{"intent": {"what": "try it"}}')
+    assert format_call(with_account) == "· try it"

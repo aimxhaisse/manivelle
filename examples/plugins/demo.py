@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from manivelle import Agent, Intent, Tool, ToolCall, ToolContext
+from manivelle import Agent, Tool, ToolCall, ToolContext
+from manivelle.tools import IntentArg
 from pydantic import BaseModel, Field
 
 
@@ -19,16 +20,14 @@ from pydantic import BaseModel, Field
 
 class NowArgs(BaseModel):
     tz: str = Field(default="UTC", description="Timezone name, e.g. 'Europe/Berlin'.")
+    # The account of a call, written by the model per call: the line the
+    # transcript shows in place of the trace.
+    intent: IntentArg
 
 
 class Now(Tool[NowArgs]):
     args_model = NowArgs
     description = "Return the current date and time in a timezone."
-
-    # What the transcript and the log show for a call, instead of its trace:
-    # the point of the call, and the argument it is about. No `where` here,
-    # because the timezone alone is not worth a line of its own.
-    intent = Intent(what="check the time")
 
     async def run(self, args: NowArgs, ctx: ToolContext) -> str:
         try:
