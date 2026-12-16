@@ -8,8 +8,8 @@ Loop per user message:
 
 Contents: `Agent` (the loop above, plus tool registration and the two plugin
 hooks — `tool_call`, which may veto or replace a call, and `tool_result`),
-`Stats` (token and throughput accounting, measured over model-request time
-only — it mirrors itself into the session so a resumed run reports its history),
+`Stats` (token accounting — it mirrors itself into the session so a resumed
+run reports its history),
 the context-window compaction that summarizes old history in place, and
 `DEFAULT_SYSTEM`, extended at startup with any `PI.md`/`AGENT.md` found
 in the working directory.
@@ -18,7 +18,6 @@ in the working directory.
 from __future__ import annotations
 
 import json
-import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -60,11 +59,8 @@ ToolResultHook = Callable[[ToolCall, str], Awaitable[None]]
 class Stats:
     """Token/turn accounting for the run.
 
-    Rates are measured over model-request time only (the time spent streaming
-    from the provider); idle time while waiting for the user does not count.
-    Counters are mirrored into the session document (`to_dict`/`from_dict`), so
-    a restored session reports what its earlier requests cost; the rates are
-    re-measured and start fresh.
+    Counters are mirrored into the session document (`to_dict`/`from_dict`),
+    so a restored session reports what its earlier requests cost.
     """
 
     prompt_tokens: int = 0  # billed input: every request's total, cache included
@@ -73,24 +69,14 @@ class Stats:
     turns: int = 0
     tool_calls: int = 0
     cached_tokens: int = 0  # of prompt_tokens, the part served from the cache
-    request_seconds: float = 0.0  # duration of the most recent request
-    request_in_tps: float = 0.0  # prompt tokens/s of the most recent request
-    request_out_tps: float = 0.0  # completion tokens/s of the most recent request
-    # Per-request token counts: the rates above are per-request, the averages
-    # below are cumulative over all requests of the session.
-    prompt_tokens_since_last: int = 0
-    completion_tokens_since_last: int = 0
-    elapsed: float = 0.0  # total model-request time this session
 
     def reset(self) -> None:
         """Forget everything (used when starting a new session)."""
         self.prompt_tokens = self.completion_tokens = self.context_tokens = 0
         self.cached_tokens = 0
-        self.prompt_tokens_since_last = self.completion_tokens_since_last = 0
         self.turns = self.tool_calls = 0
-        self.request_seconds = self.request_in_tps = self.request_out_tps = self.elapsed = 0.0
 
-    def to_dict(self) -> dict[str, float]:
+    def to_dict(self) -> dict[str, int]:
         """The session's share of the accounting (what is worth persisting)."""
         return {
             "prompt_tokens": self.prompt_tokens,
@@ -98,7 +84,6 @@ class Stats:
             "cached_tokens": self.cached_tokens,
             "turns": self.turns,
             "tool_calls": self.tool_calls,
-            "elapsed": round(self.elapsed, 3),
         }
 
     def from_dict(self, data: dict[str, Any]) -> None:
@@ -109,20 +94,6 @@ class Stats:
                 setattr(self, name, int(data.get(name) or 0))
             except (TypeError, ValueError):
                 pass
-        try:
-            self.elapsed = float(data.get("elapsed") or 0.0)
-        except (TypeError, ValueError):
-            pass
-
-    @property
-    def avg_in_tps(self) -> float:
-        """Session average input tokens/s."""
-        return self.prompt_tokens / self.elapsed if self.elapsed else 0.0
-
-    @property
-    def avg_out_tps(self) -> float:
-        """Session average output tokens/s."""
-        return self.completion_tokens / self.elapsed if self.elapsed else 0.0
 
 
 def _cache_tokens(usage: Usage) -> int:
@@ -162,9 +133,7 @@ class Agent:
         self.compact_keep = compact_keep
         self.ctx = ToolContext(self.cwd)
         self.tools: dict[str, Tool[Any]] = {}
-        self._request_started = time.perf_counter()  # set per model request (see _begin_request)
         self._stats_dirty = False  # accounting changed since the last write? (see remember)
-        self.show_cache_share = True  # show the cached share of input tokens in the UI
         self._hooks: dict[str, list[Callable[..., Any]]] = defaultdict(list)
         for tool in tools if tools is not None else DEFAULT_TOOLS:
             self.register_tool(tool)
@@ -258,7 +227,6 @@ class Agent:
             calls: dict[int, ToolCall] = {}
             self.stats.turns += 1
             usage_seen = False
-            self._begin_request()
             try:
                 async for delta in self.provider.stream(messages, self._tool_specs()):
                     if delta.text:
@@ -273,10 +241,8 @@ class Agent:
                     if delta.tool_call is not None:
                         self._apply_fragment(calls, delta.tool_call)
             except (ProviderError, OSError) as exc:
-                self._measure_request()
                 yield Error(str(exc))
                 return
-            self._measure_request()
             if not usage_seen:  # provider gave no usage: estimate context size
                 self.stats.context_tokens = len(json.dumps(messages)) // 4
             self.remember()  # this request's tokens are part of the session now
@@ -294,12 +260,6 @@ class Agent:
     def _tool_specs(self) -> list[dict[str, Any]]:
         return [tool.spec() for tool in self.tools.values()]
 
-    def _begin_request(self) -> None:
-        """Mark the start of a model request: reset the per-request counters."""
-        self._request_started = time.perf_counter()
-        self.stats.prompt_tokens_since_last = 0
-        self.stats.completion_tokens_since_last = 0
-
     def _record_usage(self, usage: Usage) -> None:
         """Add one request's usage to the totals.
 
@@ -316,22 +276,7 @@ class Agent:
         self.stats.cached_tokens += cache
         self.stats.prompt_tokens += prompt_tokens
         self.stats.completion_tokens += usage.completion_tokens
-        self.stats.prompt_tokens_since_last += prompt_tokens
-        self.stats.completion_tokens_since_last += usage.completion_tokens
         self.stats.context_tokens = usage.prompt_tokens
-
-    def _measure_request(self) -> None:
-        """Record how long the request took and the rates it produced.
-
-        Rates come from the usage the provider reported; a provider that sends
-        none leaves the rate at 0 (tokens are still counted, context estimated).
-        """
-        seconds = time.perf_counter() - self._request_started
-        self._stats_dirty = True  # the request took time: the totals moved
-        self.stats.request_seconds = seconds
-        self.stats.request_in_tps = self.stats.prompt_tokens_since_last / seconds if seconds > 0 else 0.0
-        self.stats.request_out_tps = self.stats.completion_tokens_since_last / seconds if seconds > 0 else 0.0
-        self.stats.elapsed += seconds
 
     @staticmethod
     def _apply_fragment(calls: dict[int, ToolCall], fragment: ToolCallDelta) -> None:
@@ -365,7 +310,6 @@ class Agent:
         old = messages[: -self.compact_keep]
         transcript = "\n".join(f"{m['role']}: {m.get('content') or ''}" for m in old)
         summary = ""
-        self._begin_request()
         async for delta in self.provider.stream(
             [
                 {"role": "system", "content": COMPACTION_PROMPT},
@@ -376,7 +320,6 @@ class Agent:
             if delta.usage is not None:
                 self._record_usage(delta.usage)
             summary += delta.text
-        self._measure_request()
         self.session.append({"role": "summary", "content": summary.strip()})
         self.stats.context_tokens = 0  # re-measured on the next request
         self.remember()

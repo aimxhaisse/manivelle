@@ -1,16 +1,14 @@
 """Command-line interface: argument parsing, agent assembly, print mode,
 and the line-mode REPL (the full-screen TUI lives in tui.py).
 
-Contents: `build_parser` and `make_agent` (flags, config file, env vars, and
-plugin discovery combined into a ready `Agent` — precedence is CLI flag >
-env var > config file > default), `resolve_session`/`sessions_dir` for which
-conversation a run picks up (`--session`, `--resume`, `--continue`, or new),
-`print_session_log` for echoing a restored session in line mode, `pick_for` /
-`choose_session` for the menu `--resume` without an id opens, `run_prompt` for
-one-shot print mode (raw markdown on stdout so pipes stay clean, notices on
-stderr), and `line_repl`/`print_event` for the fallback REPL used when stdout
-is piped.
-`main` is the console-script entry point.
+Contents: `build_parser` and `make_agent` (flags, config file, env vars,
+and plugin discovery combined into a ready `Agent` — precedence is CLI flag
+> env var > config file > default), `resolve_session` for which conversation
+a run picks up (`--session`, `--resume`, `--continue`, or new),
+`print_session_log` for echoing a restored session in line mode,
+`run_prompt` for one-shot print mode (raw markdown on stdout so pipes stay
+clean, notices on stderr), and `line_repl`/`print_event` for the fallback
+REPL used when stdout is piped. `main` is the console-script entry point.
 """
 
 from __future__ import annotations
@@ -25,23 +23,20 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .agent import DEFAULT_SYSTEM, Agent
-from .ansi import DIM, PROMPT, RED, RESET, BOLD, THOUGHT
-from .markdown import Markdown
+from .ansi import BOLD, DIM, PROMPT, RED, RESET
 from .plugins import discover, load_plugin
 from .provider import OpenAIProvider, ProviderError
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .tui import (
     HELP,
-    Screen,
     Spinner,
-    format_tool_call,
-    format_tool_result,
+    format_call,
     fullscreen_repl,
     print_sessions,
-    replay_session,
     resume_latest,
+    result_lines,
     run_command,
-    stats_line,
+    stats_text,
 )
 from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolFinished, ToolStarted
 
@@ -159,43 +154,41 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
             if isinstance(event, TextDelta):
                 sys.stdout.write(event.text)
             elif isinstance(event, ToolStarted):
-                print("\n".join(format_tool_call(event.call)), file=sys.stderr)
+                print(f"⚙ {format_call(event.call)}", file=sys.stderr)
     finally:
         await spinner.stop()
     print()
-    print(f"{DIM}{stats_line(agent, cache=True)}{RESET}", file=sys.stderr)
+    print(f"{DIM}{stats_text(agent)}{RESET}", file=sys.stderr)
 
 
-def print_event(event: object, markdown: Markdown) -> None:
-    """Print one agent event to the terminal with the shared styling."""
+def print_event(event: object) -> None:
+    """Print one agent event: the answer on stdout, everything else around it."""
     if isinstance(event, TextDelta):
-        for line in markdown.feed(event.text):
-            print(line)
+        sys.stdout.write(event.text)
     elif isinstance(event, ReasoningDelta):
-        # Thoughts stream to stderr in the thought tone (stdout stays clean).
-        print(f"{THOUGHT}{event.text}{RESET}", file=sys.stderr, end="")
+        print(f"{DIM}{event.text}{RESET}", file=sys.stderr, end="")
     elif isinstance(event, ToolStarted):
-        print("\n".join(format_tool_call(event.call)))
+        print(f"⚙ {format_call(event.call)}")
     elif isinstance(event, ToolFinished):
-        for line in format_tool_result(event.result):
+        for line in result_lines(event.result):
             print(line)
-        print()  # breathing room before the model's next words
     elif isinstance(event, Compacted):
-        print(f"{DIM}… context compacted ({len(event.summary)}-char summary){RESET}")
+        print(f"{DIM}… context compacted{RESET}")
     elif isinstance(event, Error):
         print(f"{RED}error: {event.message}{RESET}", file=sys.stderr)
 
 
 def print_session_log(agent: Agent) -> None:
-    """Echo a session's log: the lines the TUI's transcript would hold.
-
-    The line mode has no transcript widget, so the replayed lines go straight
-    to stdout — a resumed conversation still starts with its own history.
-    """
-    screen, markdown = Screen(), Markdown()
-    replay_session(agent.session, screen, markdown)
-    for line in screen.lines:
-        print(line)
+    """Echo a session's log plainly (line mode has no transcript widget)."""
+    for entry in agent.session.entries:
+        message = entry.message
+        role = message.get("role")
+        if role == "user":
+            print(f"{BOLD}{PROMPT}❯{RESET} {message.get('content') or ''}")
+        elif role == "tool":
+            print(f"{DIM}{message.get('content') or ''}{RESET}")
+        elif message.get("content"):
+            print(message["content"])
     print()
 
 
@@ -218,6 +211,9 @@ async def line_repl(agent: Agent) -> None:
     print(f"{DIM}{HELP}{RESET}")
     import readline  # noqa: F401  # native arrow-key prompt history in input()
 
+    async def emit(line: str) -> None:
+        print(line)
+
     while True:
         try:
             text = input(f"\n{BOLD}{PROMPT}❯{RESET} ").strip()
@@ -233,27 +229,24 @@ async def line_repl(agent: Agent) -> None:
             if command == "/resume":  # the one command that shows a conversation
                 resume_session(agent, text.partition(" ")[2].strip())
                 continue
-            if not run_command(agent, print, text):
+            if not await run_command(agent, emit, text):
                 return
             continue
         print()  # blank line after the instruction
         spinner = Spinner()
         await spinner.start()
-        markdown = Markdown()
         try:
             async for event in agent.chat(text):
                 await spinner.stop()
-                print_event(event, markdown)
+                print_event(event)
         except (ProviderError, OSError) as exc:
             print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
         except KeyboardInterrupt:
             print(f"\n{DIM}(interrupted){RESET}")
         finally:
             await spinner.stop()
-            for line in markdown.flush():
-                print(line)
         print()
-        print(f"{DIM}{stats_line(agent, cache=True)}{RESET}")
+        print(f"{DIM}{stats_text(agent)}{RESET}")
 
 
 async def repl(agent: Agent) -> None:
@@ -280,11 +273,7 @@ def pick_for(args: argparse.Namespace, directory: Path) -> SessionInfo | None:
 
 
 def choose_session(infos: list[SessionInfo]) -> SessionInfo | None:
-    """The picker for `--resume` without an id: a menu on a terminal, the list when piped.
-
-    Piped stdout gets the plain list plus a question, so the choice still works
-    through a pipe (and in scripts) instead of drawing a TUI nobody sees.
-    """
+    """The picker for `--resume` without an id: a menu on a terminal, the list when piped."""
     if not sys.stdout.isatty():
         print_sessions(sessions_dir())
         try:

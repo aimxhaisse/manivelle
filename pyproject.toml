@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-asyncio"]
 
 [project.scripts]
 manivelle = "manivelle.cli:main"
@@ -30,3 +30,7 @@ packages = ["src/manivelle"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The same setup Textual's own test suite uses: every async test runs
+# automatically, no per-test decorator.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
