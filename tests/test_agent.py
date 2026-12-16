@@ -163,6 +163,42 @@ def test_auto_compact(tmp_path: Path) -> None:
     assert len(last_request) < 6  # compacted: summary + kept messages, not full history
 
 
+def test_an_empty_summary_does_not_replace_history(tmp_path: Path) -> None:
+    """A summary the model returned blank must not wipe the conversation."""
+    # The blank response is the compaction call; the turn after it still answers.
+    provider = FakeProvider([[Delta(text="go")], [Delta(text="   \n ")], [Delta(text="ok")]])
+    agent = make_agent(tmp_path, provider, context_window=10_000, compact_at=0.5, compact_keep=2)
+    agent.stats.context_tokens = 9_000
+    events = collect(agent, "again")
+    assert not any(e.message.get("role") == "summary" for e in agent.session.entries)
+    assert not any(isinstance(e, Compacted) for e in events)
+    assert any(e.message.get("role") == "user" for e in agent.session.entries)  # history kept
+
+
+def test_a_second_summary_builds_on_the_first(tmp_path: Path) -> None:
+    """The newest summary is prior context, not conversation to summarize again."""
+    provider = FakeProvider(
+        [
+            [Delta(text="ok")],
+            [Delta(text="first gist")],  # first compaction
+            [Delta(text="ok")],
+            [Delta(text="ok")],
+            [Delta(text="second gist")],  # second compaction
+            [Delta(text="ok")],
+        ]
+    )
+    agent = make_agent(tmp_path, provider, context_window=10_000, compact_at=0.5, compact_keep=1)
+    collect(agent, "one")
+    agent.stats.context_tokens = 9_000
+    collect(agent, "two")
+    agent.stats.context_tokens = 9_000
+    collect(agent, "three")
+    compactions = [request for request in provider.requests if request[1]["content"].startswith("[Already summarized]")]
+    assert compactions, "expected a compaction that carries the previous summary"
+    carried = compactions[-1][1]["content"]
+    assert carried.count("first gist") == 1  # labelled once, not repeated as conversation too
+
+
 def test_session_persistence_round_trip(tmp_path: Path) -> None:
     provider = FakeProvider([[Delta(text="hi")]])
     agent = make_agent(tmp_path, provider)
