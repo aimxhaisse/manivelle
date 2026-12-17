@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from manivelle.agent import Agent
 from manivelle.session import Session, list_sessions
+from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.tui import (
     MAX_DETAIL_ROWS,
     MAX_PROMPT_ROWS,
@@ -23,7 +24,6 @@ from manivelle.tui import (
     PromptHistory,
     SessionPicker,
 )
-from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
 
 
@@ -146,7 +146,7 @@ async def test_streamed_output_keeps_every_line_its_own() -> None:
     one per row — code fences pass through untouched."""
     with tempfile.TemporaryDirectory() as tmp:
         app = ManivelleApp(_agent(Path(tmp), []))
-        async with app.run_test(size=(80, 24)) as pilot:
+        async with app.run_test(size=(80, 24)):
             md = Assistant()
             await app.query_one("#transcript").mount(md)
             for chunk in ["Hello wor", "ld\nsecond line\n\n```\ncode('x')\n```\n\nfinal li"]:
@@ -280,7 +280,7 @@ async def test_an_error_is_shown_whether_the_block_is_open_or_not() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
         app = ManivelleApp(agent)
-        async with app.run_test(size=(80, 24)) as pilot:
+        async with app.run_test(size=(80, 24)):
             tool = await app._add_tool_call(ToolCall(id="c9", name="echo", arguments='{"text": "x"}'))
             tool.set("Error: boom")
             assert "Error: boom" in _block_text(tool)
@@ -345,7 +345,7 @@ async def test_a_command_answers_in_one_block() -> None:
             await pilot.press("enter")
             for _ in range(4):
                 await pilot.pause()
-            answers = [block for block in _blocks(app, "notice")]
+            answers = list(_blocks(app, "notice"))
             assert len(answers) == 1
             assert answers[0].source.splitlines()[0] == "/help    show this help"
             assert "/exit" in answers[0].source  # ... all of it, in that one block

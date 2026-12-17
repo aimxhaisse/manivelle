@@ -23,9 +23,9 @@ from .types import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "DEFAULT_SYSTEM",
     "Agent",
     "Bash",
-    "DEFAULT_SYSTEM",
     "Delta",
     "Edit",
     "Error",
@@ -47,9 +47,9 @@ __all__ = [
     "ToolStarted",
     "TurnDone",
     "Write",
+    "__version__",
     "discover",
     "discover_async",
     "load_plugin",
     "setup_plugin",
-    "__version__",
 ]

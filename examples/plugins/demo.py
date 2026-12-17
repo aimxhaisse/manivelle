@@ -10,10 +10,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from manivelle import Agent, Tool, ToolCall, ToolContext
-from manivelle.tools import IntentArg
 from pydantic import BaseModel, Field
 
+from manivelle import Agent, Tool, ToolCall, ToolContext
+from manivelle.tools import IntentArg
 
 # 1. A custom tool -----------------------------------------------------------
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-
-import pytest
 from pathlib import Path
 from typing import Any
+
+import pytest
+from pydantic import BaseModel, Field
 
 from manivelle import (
     Agent,
@@ -22,7 +23,6 @@ from manivelle import (
 )
 from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.types import Compacted, Intent, Usage
-from pydantic import BaseModel, Field
 
 
 class EchoArgs(BaseModel):

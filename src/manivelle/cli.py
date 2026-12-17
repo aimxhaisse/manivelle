@@ -36,8 +36,8 @@ from .tui import (
     fullscreen_repl,
     is_error_result,
     print_sessions,
-    resume_latest,
     result_lines,
+    resume_latest,
     run_command,
     stats_text,
 )

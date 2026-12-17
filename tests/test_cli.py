@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from manivelle import cli
 from manivelle.agent import Agent
 from manivelle.session import Session
 from manivelle.tools import IntentArg, Tool
 from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
-from pydantic import BaseModel
 
 
 class FakeProvider:
