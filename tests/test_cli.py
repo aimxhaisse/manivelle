@@ -133,9 +133,9 @@ def test_an_unknown_resume_id_is_reported(capsys: pytest.CaptureFixture[str]) ->
         assert "no session matching" in _plain(errors.getvalue())  # notices go to stderr
 
 
-def test_the_line_repl_shows_tool_output_only_with_the_trace(capsys: pytest.CaptureFixture[str]) -> None:
-    """/trace is the line REPL's own copy of the toggle: one line per call
-    until it is on, the output too once it is."""
+def test_the_line_repl_shows_the_call_and_not_its_output(capsys: pytest.CaptureFixture[str]) -> None:
+    """Line mode has no transcript to open a block in: a call is its account,
+    and the output stays in the session log."""
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         agent = Agent(
@@ -144,14 +144,13 @@ def test_the_line_repl_shows_tool_output_only_with_the_trace(capsys: pytest.Capt
             tools=[Echo()],
             session=Session.create(directory / ".manivelle" / "sessions"),
         )
-        stdin = io.StringIO("/trace on\nfirst\n/trace off\nsecond\n/exit\n")
+        stdin = io.StringIO("first\nsecond\n/exit\n")
         with redirect_stdout(io.StringIO()) as captured, _stdin(stdin):
             asyncio.run(cli.line_repl(agent))
         printed = _plain(captured.getvalue())
-        assert "tool trace on" in printed and "tool trace off" in printed
-        calls = printed.count("⚙ echo · echo hi back hi")  # the account each call gets, either way
-        outputs = printed.count("the output: hi")  # ... but the output only with the trace on
-        assert calls == 2 and outputs == 1
+        assert printed.count("⚙ echo · echo hi back hi") == 2  # the account each call gets
+        assert "the output: hi" not in printed  # ... and no output
+        assert any("the output: hi" in str(e.message) for e in agent.session.entries)  # the log keeps it
 
 
 def test_print_event_shows_the_account_then_the_arguments(capsys: pytest.CaptureFixture[str]) -> None:
@@ -166,17 +165,15 @@ def test_print_event_shows_the_account_then_the_arguments(capsys: pytest.Capture
     assert lines == ["⚙ echo · say it", "text=hi"]
 
 
-def test_print_event_holds_the_output_back_unless_asked(capsys: pytest.CaptureFixture[str]) -> None:
-    """The helper, on its own: same rule as the REPL."""
+def test_print_event_holds_the_output_back_unless_it_failed(capsys: pytest.CaptureFixture[str]) -> None:
+    """The helper, on its own: an output stays out of the way, an error is worth
+    reading at once."""
     from manivelle.types import ToolFinished
 
     event = ToolFinished(call=ToolCall(id="c1", name="bash", arguments="{}"), result="the output")
     with redirect_stdout(io.StringIO()) as captured:
         cli.print_event(event)
     assert captured.getvalue() == ""
-    with redirect_stdout(io.StringIO()) as captured:
-        cli.print_event(event, show_trace=True)
-    assert "the output" in captured.getvalue()
     with redirect_stdout(io.StringIO()) as captured:
         cli.print_event(ToolFinished(call=event.call, result="Error: boom"))
     assert "Error: boom" in captured.getvalue()  # errors are never hidden

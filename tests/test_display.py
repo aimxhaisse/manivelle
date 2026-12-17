@@ -16,7 +16,6 @@ from manivelle.tui import (
     is_error_result,
     result_lines,
     stats_text,
-    trace_notice,
 )
 from manivelle.types import Intent, ToolCall
 
@@ -56,6 +55,13 @@ def test_tool_result_bounded_preview() -> None:
     lines = result_lines(result)
     assert len(lines) == 51  # 50 preview lines + the "… more" marker
     assert "10 more lines" in lines[-1]
+
+
+def test_the_preview_bound_is_the_callers() -> None:
+    """A block that opens asks for the lot; the default is the folded preview."""
+    result = "\n".join(f"line{i}" for i in range(60))
+    assert len(result_lines(result, 60)) == 60  # ... and nothing is cut
+    assert len(result_lines(result, 10)) == 11  # the marker still counts the rest
 
 
 def test_tool_result_keeps_one_row_per_source_line() -> None:
@@ -113,11 +119,6 @@ def test_an_account_written_as_a_plain_string_still_renders() -> None:
     the words stand for the account."""
     call = _call("nope", '{"path": "src/x.py", "intent": "peek at it"}')
     assert format_call(call) == "· peek at it"
-
-
-def test_the_trace_toggle_says_which_way_it_went() -> None:
-    assert trace_notice(True) == "tool trace on: output shown"
-    assert trace_notice(False) == "tool trace off: intents only"
 
 
 def test_the_context_meter_fills_green_to_red(tmp_path) -> None:

@@ -4,22 +4,21 @@ A thin shell over the agent: a header with the run's stats, a transcript of
 blocks (one widget per event kind — user message, thinking, tool call, model
 output, notice — all sharing one look), and a `TextArea` prompt with
 emacs-friendly keys. Wrapping, scrolling, selection, and the editor are all
-stock Textual; the only real logic here is turning agent events into blocks.
+stock Textual; the only real logic here is turning agent events into blocks,
+and the focus that walks them.
 
-A tool block shows what the model said the call was for (`format_call`), then
-the arguments it was given — folded past `MAX_DETAIL_ROWS` until `enter` on an
-empty prompt opens them (`ManivelleApp.action_unfold_arguments`) — and keeps
-the output behind `ctrl+t` (`ManivelleApp.action_toggle_trace`), which flips
-the whole transcript between the shape of the work and its details. Errors are
-shown either way: a failed call is worth reading without asking.
+The transcript is a buffer like any other: `tab` moves the focus into it from
+the prompt, the arrow keys move it from block to block (`Transcript`), and
+`enter` on a tool block walks it out (`Block.action_widen`) — folded, then as
+much output as the viewport holds, then all of it, then folded again. Errors
+are shown either way: a failed call is worth reading without asking.
 
 Contents: `Spinner` (the non-TUI spinner, used by print mode and the line
 REPL), the display helpers shared with line mode (`stats_text`, `ctx_meter`,
-`format_call`, `details_of`, `account_of`, `result_lines`, `trace_notice`,
-`print_sessions`, `run_command`),
-`PromptHistory`, the widgets (`Transcript`, `Assistant`, `Block`,
-`PromptArea`), `ManivelleApp`, and `SessionPicker` (the menu `--resume`
-without an id opens).
+`format_call`, `details_of`, `account_of`, `result_lines`, `print_sessions`,
+`run_command`), `PromptHistory`, the widgets (`Transcript`, `Assistant`,
+`Block`, `PromptArea`), `ManivelleApp`, and `SessionPicker` (the menu
+`--resume` without an id opens).
 """
 
 from __future__ import annotations
@@ -51,7 +50,8 @@ from .types import Compacted, Error, Intent, ReasoningDelta, TextDelta, ToolCall
 
 MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
 MAX_DETAIL_ROWS = 6  # an argument block shows this many before the rest is folded away
-MAX_RESULT_LINES = 50  # tool output lines shown before the "… more" marker
+MAX_RESULT_LINES = 50  # a folded block's preview, before the "… more" marker
+STEPS = {"folded": "partial", "partial": "open", "open": "folded"}  # the shapes a block cycles through
 SPINNER_FRAME_SECONDS = 0.15
 METER_WIDTH = 10  # cells of the context meter in the header
 METER_FULL, METER_EMPTY = "█", "░"  # filled and unfilled meter cells
@@ -61,10 +61,9 @@ HELP = """/help    show this help
 /tools   list registered tools
 /new     start a fresh session
 /resume [id]   pick up a stored session (default: the latest)
-/trace   [on|off] show tool output, not just its one line
 /exit    quit (also ctrl+d)"""
 
-HINT = "enter send · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+t trace · ctrl+c interrupt · ctrl+d quit"
+HINT = "enter send · tab read the transcript · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+c ctrl+d"
 
 
 class Spinner:
@@ -184,11 +183,6 @@ def resume_latest(agent: Agent) -> Session:
     return agent.adopt_session(session)
 
 
-def trace_notice(on: bool) -> str:
-    """What the trace toggle reports, so both REPLs say it the same way."""
-    return f"tool trace {'on: output shown' if on else 'off: intents only'}"
-
-
 def format_call(call: ToolCall) -> str:
     """A tool call as the one line it gets in the transcript: `· what · value`.
 
@@ -221,12 +215,17 @@ def details_of(call: ToolCall, tools: dict[str, Any]) -> list[str]:
     return [f"{key}={one_line(value)}" for key, value in call.parsed.items() if key != ACCOUNT_FIELD]
 
 
-def result_lines(result: str) -> list[str]:
-    """Tool output for display: one line per source line, bounded."""
+def result_lines(result: str, limit: int = MAX_RESULT_LINES) -> list[str]:
+    """Tool output for display: one line per source line, up to `limit` of them.
+
+    Past the limit the last row says how many are left behind, so the cut is
+    never silent. `limit` is the caller's: a folded tool block shows a preview,
+    an opened one asks for the lot.
+    """
     lines = result.splitlines() or ["(no output)"]
-    if len(lines) <= MAX_RESULT_LINES:
+    if len(lines) <= limit:
         return lines
-    return [*lines[:MAX_RESULT_LINES], f"… {len(lines) - MAX_RESULT_LINES} more lines"]
+    return [*lines[:limit], f"… {len(lines) - limit} more lines"]
 
 
 def is_error_result(result: str) -> bool:
@@ -236,20 +235,20 @@ def is_error_result(result: str) -> bool:
 async def run_command(agent: Agent, emit: Callable[[str], Awaitable[None]], text: str) -> bool:
     """Run a /command. Returns False when the REPL should exit.
 
-    Two commands are not here, because both are about the transcript rather
-    than the agent: `/resume`, which means rebuilding the blocks from another
-    document (`ManivelleApp._resume`), and `/trace`, which is a display flag
-    (`ManivelleApp.action_toggle_trace`, and the line REPL's own `show_trace`).
+    `emit` takes the answer whole, lines included: a command has one answer,
+    and the TUI draws it as one block (`/help` as five would be five panels).
+
+    `/resume` is not here, because it is about the transcript rather than the
+    agent: it means rebuilding the blocks from another document
+    (`ManivelleApp._resume`).
     """
     command = text.partition(" ")[0]
     if command in ("/exit", "/quit"):
         return False
     if command == "/help":
-        for line in HELP.splitlines():
-            await emit(line)
+        await emit(HELP)
     elif command == "/tools":
-        for name, tool in agent.tools.items():
-            await emit(f"{name}: {tool.description}")
+        await emit("\n".join(f"{name}: {tool.description}" for name, tool in agent.tools.items()))
     elif command == "/new":
         agent.new_session()
         await emit(f"new session {agent.session.id[:12]}: {agent.session.path}")
@@ -303,7 +302,8 @@ class PromptHistory:
 
 
 class Transcript(VerticalScroll):
-    """The transcript's scroller: follows the tail while output arrives.
+    """The transcript's scroller: follows the tail while output arrives, and
+    walks the focus from block to block while the reader looks back.
 
     `anchor()` would be the textbook tail-follow, but it is buggy today:
     content shorter than the viewport drives `scroll_y` negative and pushes
@@ -312,7 +312,19 @@ class Transcript(VerticalScroll):
     same behaviour minus the bugs: the `virtual_size` reactive notices every
     growth of the content, and while the reader is at the bottom the view
     stays there; scrolling up lets go, and coming back down resumes.
+
+    The buffer itself is not focusable (`can_focus = False`) — `tab` from the
+    prompt lands on the first block instead, and the arrows move from block to
+    block, the transcript scrolling to keep the one under the focus in view.
+    The arrows stop at the ends: the first block is where `up` leaves you, not
+    a step around to the last.
     """
+
+    can_focus = False
+    BINDINGS = [
+        Binding("down", "next_block", show=False),
+        Binding("up", "previous_block", show=False),
+    ]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -326,6 +338,39 @@ class Transcript(VerticalScroll):
         if self._follow:
             self.scroll_end(animate=False)
 
+    def expand(self, block: Block) -> None:
+        """Widen a block without moving the view: the reader is reading *here*,
+        and a height change above the fold would drag it away.
+
+        Widening grows the content, which the tail-follow above would otherwise
+        take as new output and scroll to the bottom. So the follow is let go for
+        the change (it resumes as soon as the reader reaches the bottom again),
+        and the block's own head is kept on screen.
+        """
+        self._follow = False
+        block.widen()
+        self.scroll_to_widget(block, animate=False, origin_visible=True)
+
+    def action_next_block(self) -> None:
+        self._step(1)
+
+    def action_previous_block(self) -> None:
+        self._step(-1)
+
+    def _step(self, step: int) -> None:
+        """One block this way, clamped at the ends.
+
+        `screen.focus_next()` would wrap — past the last block to the first,
+        and past the first to the last — which reads as the transcript being a
+        loop when it is a document.
+        """
+        blocks = list(self.query(".block"))
+        if not blocks:
+            return
+        focused = self.app.focused
+        index = blocks.index(focused) if focused in blocks else 0
+        blocks[max(0, min(index + step, len(blocks) - 1))].focus()
+
 
 class Assistant(Markdown):
     """The model's output: streamed markdown, in one transcript block.
@@ -337,6 +382,8 @@ class Assistant(Markdown):
     until their last line is complete, so a chunk boundary can never insert
     anything mid-line.
     """
+
+    can_focus = True  # the transcript's focus walks it like any other block
 
     def __init__(self) -> None:
         super().__init__(classes="block assistant")
@@ -379,35 +426,68 @@ class Block(Static):
     app's CSS), so the eye sorts them at a glance. The source text is kept
     on the widget, so streaming updates are just `set(new_text)` + refresh.
 
-    A tool block holds two things: `source`, what the tool returned, and the
-    one line the block shows for it (`render` decides which, following the
-    app's `trace`). Switching that line re-renders in place, so the toggle is
-    live for the whole conversation, not just for what comes next.
+    A block is a stop the focus can walk to (`can_focus`, the arrow keys in
+    `Transcript`), and `enter` walks a tool block through the three shapes an
+    output has: folded (the account and a `… hidden` note), `partial` (the
+    arguments and as much output as the viewport holds), and `open` (all of it).
+    Either open shape carries the `open` class, so the CSS keeps the border lit
+    after the focus moves on; the next `enter` past the last one folds it away.
     """
 
-    def __init__(self, kind: str, source: str = "", call: ToolCall | None = None, trace: bool = False) -> None:
+    can_focus = True  # a stop the transcript's focus walks to (see `Transcript`)
+    BINDINGS = [Binding("enter", "widen", "open")]
+
+    def __init__(self, kind: str, source: str = "", call: ToolCall | None = None) -> None:
         super().__init__(classes=f"block {kind}")
         self.kind = kind
         self.source = source
         self.call = call  # tool blocks only: what was invoked
-        self.trace = trace  # tool blocks only: the output, not just the one line
-        self.arguments_folded = True  # ... and the arguments, on one line until asked
+        self.shown = "folded"  # folded → partial → open → folded
 
     def set(self, source: str) -> None:
         """Replace the block's content and re-render it."""
         self.source = source
-        self.refresh()
+        self.refresh(layout=True)  # a result changes how tall the block is
 
-    def set_trace(self, trace: bool) -> None:
-        """Show the output or just the one line, without touching what was run."""
-        if self.trace != trace:
-            self.trace = trace
-            self.refresh()
+    def action_widen(self) -> None:
+        """`enter` on the block: one step out, keeping the view where it is."""
+        self.app.query_one("#transcript", Transcript).expand(self)
 
-    def toggle_arguments(self) -> None:
-        """Show every argument row, or only the first few of them."""
-        self.arguments_folded = not self.arguments_folded
-        self.refresh()
+    def widen(self) -> None:
+        """One step out: folded → as much as the viewport holds → all of it.
+
+        Shapes that draw the same thing are skipped rather than stepped into,
+        so `enter` never changes the screen for nothing: a block with one line
+        of output has two shapes and toggles between them, a user message or a
+        call with nothing behind it has one and does nothing.
+        """
+        drawn = self._drawn()
+        shown = self.shown
+        for _ in range(len(STEPS)):
+            shown = STEPS[shown]
+            if shown == self.shown or self._drawn(shown) != drawn:
+                break
+        else:
+            return
+        self.shown = shown
+        self.set_class(shown != "folded", "open")  # ... and mark it, so it stays findable
+        self.refresh(layout=True)  # the height changes with it
+
+    def _drawn(self, shown: str | None = None) -> str:
+        """What the block draws as, in this shape — what `widen` asks whether a
+        step would change anything at all."""
+        keep = self.shown
+        if shown is not None:
+            self.shown = shown
+        try:
+            return str(self.render().plain)
+        finally:
+            self.shown = keep
+
+    @property
+    def open(self) -> bool:
+        """Whether this block shows more than the folded shape (any of them)."""
+        return self.shown != "folded"
 
     def render(self) -> Any:
         match self.kind:
@@ -436,19 +516,30 @@ class Block(Static):
             out.append(f" {summary}", style="dim")
         if self.call and (rows := self.argument_rows()):
             # what the call was given: the arguments the head did not already
-            # show, one row each, folded onto the first few until asked for
-            shown = MAX_DETAIL_ROWS if self.arguments_folded else len(rows)
+            # show, one row each, the first few until the block is open
+            shown = len(rows) if self.open else MAX_DETAIL_ROWS
             for line in rows[:shown]:
                 out.append(f"\n{line}", style="dim")
             if len(rows) > shown:
                 out.append(f"\n{self._fold_note(len(rows) - shown)}", style="dim italic")
-        if self.source and (self.trace or is_error_result(self.source)):
-            tone = "red" if is_error_result(self.source) else "dim"
-            for line in result_lines(self.source):
+        if self.source and (self.open or is_error_result(self.source)):
+            # `output_lines` decides how much; an error is drawn from the folded
+            # shape either way, since a failure is worth reading without asking
+            tone = "red" if is_error_result(self.source) else ""
+            for line in self.output_lines():
                 out.append(f"\n{line}", style=tone)
-        elif self.source:  # trace off: the output is still there, one row down
+        elif self.source:  # folded: the output is still there, one row down
             out.append(f"\n{self._hidden_note()}", style="dim italic")
         return out
+
+    def output_lines(self) -> list[str]:
+        """The output this block draws: all of it when open, the viewport's
+        worth when partially open, the bounded preview when folded."""
+        lines = self.source.splitlines() or ["(no output)"]
+        if not self.open or self.shown == "open":
+            return lines
+        room = max(1, self.app.query_one("#transcript", Transcript).size.height - 1)
+        return result_lines(self.source, room)
 
     def argument_rows(self) -> list[str]:
         """The rows this block shows for the call: its arguments, less any the
@@ -469,16 +560,19 @@ class Block(Static):
         return f"· {hidden} more — enter to show them"
 
     def _hidden_note(self) -> str:
-        """Where the output went while the trace is off, and how to get it back."""
-        lines = len(result_lines(self.source))  # the marker included: a cut output says so too
+        """Where the output went while the block is folded, and how to get it back.
+
+        The count is the output's own, not the preview's: `… 51 lines of output
+        hidden` next to a 300-line result would be a lie about what is behind it.
+        """
+        lines = len(self.source.splitlines())
         plural = "" if lines == 1 else "s"
-        return f"· {lines} line{plural} of output hidden — ctrl+t to show it"
+        return f"· {lines} line{plural} of output hidden — enter to show it"
 
 
 class PromptArea(TextArea):
     """The prompt box: enter sends, ctrl+j inserts a newline, ctrl+p/ctrl+n
-    recall history. An enter with nothing typed is not a send: it opens the
-    arguments of the last tool block (`ManivelleApp.action_unfold_arguments`).
+    recall history, tab hands the focus to the transcript.
 
     Everything else is stock `TextArea` — already emacs friendly
     (ctrl+a/ctrl+e line ends, ctrl+k/ctrl+w/ctrl+u kill, ctrl+z undo) — and the
@@ -495,8 +589,7 @@ class PromptArea(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()  # TextArea would otherwise insert a newline
-            if self.text.strip() or not await self.app.action_unfold_arguments():
-                await self.app.action_submit()  # nothing typed: enter unfolds, it does not send
+            await self.app.action_submit()  # an empty prompt sends nothing
             return
         await super()._on_key(event)
 
@@ -535,20 +628,33 @@ class ManivelleApp(App[None]):
     #header { height: 1; background: $boost; padding: 0 1; }
     #transcript { height: 1fr; padding: 0 1; }
     /* Every block is the same shape: a left border tinted by kind, so the
-       eye sorts thinking / tool / output at a glance. */
+       eye sorts thinking / tool / output at a glance. The focused one lights
+       up, so the arrows always have an answer. */
     .block { width: 100%; height: auto; margin: 0 0 1 0; border-left: thick $panel; padding: 0 0 0 1; }
+    .block:focus { background: $boost; }
     .user { border-left: thick $accent; }
     .thinking { border-left: thick $secondary; }
     .tool { border-left: thick $primary; }
     .notice { border-left: thick $warning; }
     .error { border-left: thick $error; }
+    /* ... and an opened one keeps its border lit, so what you unfolded stays
+       findable once the focus has moved on. `$success` because the other four
+       are taken (see the kinds above) — `$accent` would have been the default
+       theme's warning orange, which a notice is already using. */
+    .open { border-left: double $success; }
+    /* Textual gives every markdown block a row below it (`Markdown >
+       MarkdownParagraph { margin: 0 0 1 0 }`), which reads as a blank line
+       after the answer — two lines of output in a three-row block. The gap
+       between blocks is prose; the one after the last is not. */
+    .assistant MarkdownBlock:last-child { margin-bottom: 0; }
     #prompt { height: 3; border: round $accent; scrollbar-size: 0 0; }
     #hint { height: 1; color: $text-muted; padding: 0 1; }
     """
 
     BINDINGS = [
+        Binding("tab", "read_transcript", "read the transcript", priority=True),
+        Binding("shift+tab", "write_prompt", "back to the prompt", priority=True),
         Binding("ctrl+c", "interrupt", "interrupt / clear", priority=True),
-        Binding("ctrl+t", "toggle_trace", "tool output", priority=True),
         Binding("ctrl+d", "exit_app", "quit", priority=True),
     ]
 
@@ -564,7 +670,6 @@ class ManivelleApp(App[None]):
         self._turn: Worker | None = None
         self._spinner: Timer | None = None
         self._frame = 0
-        self.trace = False  # tool blocks show one line; ctrl+t shows the output too
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
@@ -647,7 +752,7 @@ class ManivelleApp(App[None]):
 
     async def _add_tool_call(self, call: ToolCall) -> Block:
         """A tool block for a call, showing its one line and waiting for the result."""
-        return await self._add(Block("tool", call=call, trace=self.trace))
+        return await self._add(Block("tool", call=call))
 
     def _tool_block(self, call_id: str) -> Block | None:
         """The block a result belongs to, by the id of the call it answers."""
@@ -741,8 +846,6 @@ class ManivelleApp(App[None]):
         await self._add_user(text)
         if text.partition(" ")[0] == "/resume":
             await self._resume(text)
-        elif text.partition(" ")[0] == "/trace":
-            await self.action_toggle_trace()  # the command is the key: same flag, same notice
         elif text.startswith("/"):
             if not await run_command(self.agent, self._emit, text):
                 self.exit()
@@ -768,35 +871,28 @@ class ManivelleApp(App[None]):
         self.history.index = -1
         self.history.draft = ""
 
-    async def action_unfold_arguments(self) -> bool:
-        """Open the call of the tool block last in view, if it has rows to show.
+    def action_read_transcript(self) -> None:
+        """`tab`: the door between the prompt and the transcript, pressed this
+        way round — into the transcript (onto the block nearest the bottom,
+        where the reader's eye already is), and back to the prompt from there.
 
-        Enter does double duty in the prompt box: it submits a message, and with
-        nothing typed it opens the arguments of the call on screen — the one
-        thing a block holds back that is worth a key of its own. Returns whether
-        it had something to open, so the prompt knows not to submit an empty
-        message.
+        Both keys are this one door, so each works from either side: a key that
+        only moved one way would leave a block with no way out but `shift+tab`.
+        Stepping through the blocks is the arrows' job.
         """
-        last = None
-        for block in self.query(".block.tool"):
-            if block.argument_rows():
-                last = block  # the transcript is in order, so the last one is the nearest
-        if last is None:
-            return False
-        last.toggle_arguments()
-        return True
+        if self.focused is None or self.focused.has_class("block"):
+            self.query_one("#prompt", PromptArea).focus()
+            return
+        if blocks := list(self.query(".block")):
+            blocks[-1].focus()
 
-    async def action_toggle_trace(self) -> None:
-        """ctrl+t: show tool output, or only the one line each call is about.
-
-        Every block on screen follows at once — a transcript you can flip
-        between the shape of the work and its details. The session log keeps
-        both either way; this is only about what is drawn.
-        """
-        self.trace = not self.trace
-        for block in self._tools.values():
-            block.set_trace(self.trace)
-        await self._notice(trace_notice(self.trace))
+    def action_write_prompt(self) -> None:
+        """`shift+tab`: the same door, the other way round."""
+        if self.focused is not None and self.focused.has_class("block"):
+            self.query_one("#prompt", PromptArea).focus()
+            return
+        if blocks := list(self.query(".block")):
+            blocks[-1].focus()
 
     def action_exit_app(self) -> None:
         self.exit()

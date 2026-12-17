@@ -7,9 +7,9 @@ and plugin discovery combined into a ready `Agent` — precedence is CLI flag
 a run picks up (`--session`, `--resume`, `--continue`, or new),
 `print_session_log` for echoing a restored session in line mode,
 `run_prompt` for one-shot print mode (raw markdown on stdout so pipes stay
-clean, notices on stderr), and `line_repl`/`print_event` for the fallback
-REPL used when stdout is piped — which owns its own `/trace` flag, the same
-one `ctrl+t` flips in the TUI. `main` is the console-script entry point.
+clean, notices on stderr), and `line_repl` for the fallback REPL used when
+stdout is piped — one line per call, no transcript to open there. `main` is
+the console-script entry point.
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ from .tui import (
     result_lines,
     run_command,
     stats_text,
-    trace_notice,
 )
 from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolError, ToolFinished, ToolStarted
 
@@ -165,12 +164,12 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
     print(f"{DIM}{stats_text(agent, plain=True)}{RESET}", file=sys.stderr)
 
 
-def print_event(event: object, show_trace: bool = False, tools: dict[str, Any] | None = None) -> None:
+def print_event(event: object, tools: dict[str, Any] | None = None) -> None:
     """Print one agent event: the answer on stdout, everything else around it.
 
     A call is its head — the account the model wrote — with the arguments it was
-    given under it, as in the TUI. The output follows `show_trace`: one line per
-    call by default, the output too when the reader asked for the trace.
+    given under it, as in the TUI. Line mode has no transcript to open a block
+    in, so a good output stays in the log; a failed one is worth reading at once.
     """
     if isinstance(event, TextDelta):
         sys.stdout.write(event.text)
@@ -181,10 +180,9 @@ def print_event(event: object, show_trace: bool = False, tools: dict[str, Any] |
         print(f"⚙ {event.call.name}{f' {head}' if head else ''}")
         for line in details_of(event.call, tools or {}):
             print(f"{DIM}{line}{RESET}")
-    elif isinstance(event, ToolFinished):
-        if show_trace or is_error_result(event.result):
-            for line in result_lines(event.result):
-                print(line)
+    elif isinstance(event, ToolFinished) and is_error_result(event.result):
+        for line in result_lines(event.result):
+            print(line)
     elif isinstance(event, Compacted):
         print(f"{DIM}… context compacted{RESET}")
     elif isinstance(event, Error):
@@ -224,8 +222,6 @@ async def line_repl(agent: Agent) -> None:
     print(f"{DIM}{HELP}{RESET}")
     import readline  # noqa: F401  # native arrow-key prompt history in input()
 
-    show_trace = False  # as in the TUI: one line per call until /trace says otherwise
-
     async def emit(line: str) -> None:
         print(line)
 
@@ -244,11 +240,6 @@ async def line_repl(agent: Agent) -> None:
             if command == "/resume":  # the one command that shows a conversation
                 resume_session(agent, text.partition(" ")[2].strip())
                 continue
-            if command == "/trace":  # the display flag this REPL owns (see run_command)
-                state = text.partition(" ")[2].strip().lower()
-                show_trace = show_trace if not state else state in ("on", "1", "true", "yes")
-                await emit(trace_notice(show_trace))
-                continue
             if not await run_command(agent, emit, text):
                 return
             continue
@@ -258,7 +249,7 @@ async def line_repl(agent: Agent) -> None:
         try:
             async for event in agent.chat(text):
                 await spinner.stop()
-                print_event(event, show_trace, agent.tools)
+                print_event(event, agent.tools)
         except (ProviderError, OSError) as exc:
             print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
         except KeyboardInterrupt:
