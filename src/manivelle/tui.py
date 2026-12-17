@@ -13,6 +13,11 @@ the prompt, the arrow keys move it from block to block (`Transcript`), and
 much output as the viewport holds, then all of it, then folded again. Errors
 are shown either way: a failed call is worth reading without asking.
 
+An empty session opens with the MOTD (`motd.Motd`): the animated `manivelle`
+logo, mounted in the buffer like any block — scrollable, focusable — and still
+when the first thing is said. A session with a log opens with its own history
+instead (`_replay`).
+
 Contents: `Spinner` (the non-TUI spinner, used by print mode and the line
 REPL), the display helpers shared with line mode (`stats_text`, `ctx_meter`,
 `format_call`, `details_of`, `account_of`, `result_lines`, `print_sessions`,
@@ -44,6 +49,7 @@ from textual.widgets import DataTable, Markdown, Static, TextArea
 from textual.worker import Worker
 
 from .agent import Agent
+from .motd import Motd
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .tools import ACCOUNT_FIELD, one_line
 from .types import (
@@ -647,6 +653,9 @@ class ManivelleApp(App[None]):
     .tool { border-left: thick $primary; }
     .notice { border-left: thick $warning; }
     .error { border-left: thick $error; }
+    /* The MOTD is a block too — the animated logo an empty session opens with
+       (see `motd.Motd`) — so it keeps the same border, in its own colour. */
+    .motd { border-left: thick $success; }
     /* ... and an opened one keeps its border lit, so what you unfolded stays
        findable once the focus has moved on. `$success` because the other four
        are taken (see the kinds above) — `$accent` would have been the default
@@ -680,6 +689,7 @@ class ManivelleApp(App[None]):
         self._turn: Worker | None = None
         self._spinner: Timer | None = None
         self._frame = 0
+        self._motd: Motd | None = None  # the greeting, while the session is still empty
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
@@ -689,6 +699,8 @@ class ManivelleApp(App[None]):
 
     async def on_mount(self) -> None:
         await self._replay()  # a continued session opens with its own history
+        if not self._transcript().children:
+            self._motd = await self._add(Motd())  # an empty session opens with the logo
         self._refresh_header()
         self.query_one("#prompt", PromptArea).focus()
 
@@ -732,6 +744,7 @@ class ManivelleApp(App[None]):
     async def _replay(self) -> None:
         """Rebuild the transcript from the session's log (resume/continue)."""
         self._transcript().remove_children()
+        self._motd = None  # a stored conversation has its own opening; the logo belongs to an empty one
         await self._close()
         self._tools.clear()
         for entry in self.agent.session.entries:
@@ -758,6 +771,9 @@ class ManivelleApp(App[None]):
 
     async def _add_user(self, text: str) -> None:
         await self._close()
+        if self._motd is not None:
+            self._motd.settle()  # the conversation has started: the logo stops waving
+            self._motd = None
         await self._add(Block("user", text))
 
     async def _add_tool_call(self, call: ToolCall) -> Block:

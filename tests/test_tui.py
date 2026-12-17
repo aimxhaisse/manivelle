@@ -7,11 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+from itertools import pairwise
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from manivelle.agent import Agent
+from manivelle.motd import ART, STRIDE, TAIL, WIDTH, wave
 from manivelle.session import Session, list_sessions
 from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.tui import (
@@ -462,9 +464,11 @@ async def test_the_first_message_starts_at_the_top() -> None:
         agent = _agent(Path(tmp), [[Delta(text="short reply\n")]])
         app = ManivelleApp(agent)
         async with app.run_test(size=(80, 24)) as pilot:
+            motd = app.query_one(".motd")  # an empty session opens with the logo
             await _send(app, pilot, "hi")
             user = _blocks(app, "user")[0]
-            assert user.region.y <= 1  # at the top of the transcript, not the bottom
+            assert motd.region.y <= 1  # the greeting is at the top, not the bottom
+            assert user.region.y == motd.region.bottom + 1  # ... and the first message is the block under it
 
 
 def _restored_agent(tmp: Path) -> Agent:
@@ -716,3 +720,70 @@ async def test_a_tool_block_folds_more_than_it_shows_until_opened() -> None:
             opened = _block_text(tool)
             assert f"key{MAX_DETAIL_ROWS}=" in opened  # opened: every row is there
             assert "enter to show them" not in opened
+
+
+async def test_an_empty_session_opens_with_the_motd() -> None:
+    """The MOTD is the first block of an empty session: the animated logo over
+    what this is, in the buffer like any other block."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), [[Delta(text="hi\n")]]))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            motd = app.query_one(".motd")
+            assert motd is list(app.query(".block"))[0]  # the first block in the transcript
+            drawn = _block_text(motd)
+            assert all(row in drawn for row in ART)  # the logo, every row of the art
+            assert "/help" in drawn  # ... and where to start from
+
+
+async def test_the_motd_animates_until_the_talk_starts() -> None:
+    """The comet runs while the session is empty and stops on the first message:
+    a logo still waving under an answer would be noise, not a greeting."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), [[Delta(text="hi\n")]]))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            motd = app.query_one(".motd")
+            assert list(motd._timers)  # the wave is running
+            stood = motd._step
+            await pilot.pause(0.5)
+            assert motd._step > stood  # ... and the frames keep coming
+            await _send(app, pilot, "hi")
+            settled = motd._step
+            assert not list(motd._timers)  # settled: the wave stopped
+            assert app._motd is None  # ... and the app has let it go
+            await pilot.pause(0.5)
+            assert motd._step == settled  # the logo stands where it was
+
+
+async def test_a_restored_session_opens_with_its_own_history() -> None:
+    """A session with a log shows the conversation, not the logo: the MOTD is
+    for an empty session, and a stored one has its own opening."""
+    with tempfile.TemporaryDirectory() as tmp:
+        original = _restored_agent(Path(tmp))
+        agent = _agent(Path(tmp), [])
+        agent.adopt_session(Session.open(original.session.path))
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert not list(app.query(".motd"))  # no logo
+            assert _blocks(app, "user")[0].source == "do the thing"  # the conversation instead
+
+
+def test_the_comet_walks_the_logo_and_back() -> None:
+    """The frames: every one is the whole art with the comet on it, walking across
+    the columns and back, its tail in the ramp's colours."""
+    sweep = 2 * WIDTH // STRIDE  # the walk, across the logo and back
+    drawn = [wave(step) for step in range(sweep)]
+    assert all(frame.art == ART for frame in drawn)  # the logo is always there to read
+    assert all(len(frame.styles) == WIDTH for frame in drawn)  # one style per column
+    assert all(len(row) == WIDTH for row in ART)  # ... and every row as wide as the walk
+    lit = [[i for i, style in enumerate(frame.styles) if style] for frame in drawn]
+    assert all(cells == list(range(cells[0], cells[-1] + 1)) for cells in lit)  # the comet is contiguous
+    assert all(len(cells) <= TAIL for cells in lit)  # ... and no longer than its tail
+    heads = [cells[-1] for cells in lit]  # the comet's head, column by column
+    turn = heads.index(max(heads))  # where it turned round, at the far end of the logo
+    assert all(later > sooner for sooner, later in pairwise(heads[: turn + 1]))  # out across the logo
+    assert all(sooner > later for sooner, later in pairwise(heads[turn:]))  # ... and back
+    assert max(heads) >= WIDTH - STRIDE  # ... and it reaches the end, not short of it
+    assert drawn[0] == wave(0)  # a frame is a function of its step, not of the walk
