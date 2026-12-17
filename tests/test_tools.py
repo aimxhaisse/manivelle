@@ -12,7 +12,17 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from manivelle.tools import Bash, BashArgs, Edit, EditArgs, IntentArg, Read, ReadArgs, Tool, ToolContext
+from manivelle.tools import (
+    Bash,
+    BashArgs,
+    Edit,
+    EditArgs,
+    IntentArg,
+    Read,
+    ReadArgs,
+    Tool,
+    ToolContext,
+)
 from manivelle.tui import details_of, format_call
 from manivelle.types import Intent, ToolCall
 
@@ -40,7 +50,6 @@ def _alive(pid: int) -> bool:
 
 def test_a_timed_out_command_takes_its_children_with_it(tmp_path: Path) -> None:
     """Killing the shell alone would leave a backgrounded child running forever."""
-    marker = "manivelle-orphan-probe"
 
     async def run() -> str:
         # The shell prints its own pid's children, so the test checks that exact pid.

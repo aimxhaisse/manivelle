@@ -39,14 +39,24 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 from textual.geometry import Size
-from textual.widgets import DataTable, Markdown, Static, TextArea
 from textual.timer import Timer
+from textual.widgets import DataTable, Markdown, Static, TextArea
 from textual.worker import Worker
 
 from .agent import Agent
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .tools import ACCOUNT_FIELD, one_line
-from .types import Compacted, Error, Intent, ReasoningDelta, TextDelta, ToolCall, ToolFinished, ToolStarted, TurnDone
+from .types import (
+    Compacted,
+    Error,
+    Intent,
+    ReasoningDelta,
+    TextDelta,
+    ToolCall,
+    ToolFinished,
+    ToolStarted,
+    TurnDone,
+)
 
 MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
 MAX_DETAIL_ROWS = 6  # an argument block shows this many before the rest is folded away
@@ -114,14 +124,14 @@ def _mix(a: str, b: str, t: float) -> str:
     """Blend two hex colours, `t` of the way from `a` to `b`."""
     ca = tuple(int(a[i : i + 2], 16) for i in (1, 3, 5))
     cb = tuple(int(b[i : i + 2], 16) for i in (1, 3, 5))
-    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb, strict=True))
 
 
 def _meter_colour(fraction: float) -> str:
     """The ramp's colour at `fraction` of the window — green while it is empty,
     red once it is full, blended between two neighbouring stops."""
     fraction = min(max(fraction, 0.0), 1.0)
-    for (lo, low), (hi, high) in zip(METER_STOPS, METER_STOPS[1:]):
+    for (lo, low), (hi, high) in zip(METER_STOPS, METER_STOPS[1:], strict=True):
         if fraction <= hi:
             return _mix(low, high, 0.0 if hi == lo else (fraction - lo) / (hi - lo))
     return METER_STOPS[-1][1]

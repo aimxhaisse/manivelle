@@ -16,7 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio"]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",  # lint and format for `just lint` / `just fix`
+]
 
 [project.scripts]
 manivelle = "manivelle.cli:main"
@@ -27,6 +31,24 @@ manivelle = "manivelle.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/manivelle"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# Errors and warnings plus the fixable style families. The tree passes all of
+# these today, so a new violation is a real regression. E501 (line length) is
+# deliberately left out: the code is written around ~110-column lines with long
+# docstrings, and enforcing 100 would mean reformatting most of it.
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# `Tool` is subclassed as `Tool[ArgsModel]` across the package and by plugins
+# loaded at runtime. PEP 695 type parameters (`class Tool[ArgsT]`) would be a
+# public-API change, so the `Generic[...]` spelling stays.
+"src/manivelle/tools.py" = ["UP046"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

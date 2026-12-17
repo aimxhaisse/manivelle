@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,10 +92,8 @@ class Stats:
         """Restore the persisted counters (anything missing stays at 0)."""
         self.reset()
         for name in ("prompt_tokens", "completion_tokens", "cached_tokens", "turns", "tool_calls"):
-            try:
+            with suppress(TypeError, ValueError):
                 setattr(self, name, int(data.get(name) or 0))
-            except (TypeError, ValueError):
-                pass
 
 
 def _cache_tokens(usage: Usage) -> int:

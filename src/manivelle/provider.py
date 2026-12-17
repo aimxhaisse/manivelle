@@ -10,8 +10,9 @@ reasoning, tool-call fragments, and usage.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -48,25 +49,25 @@ class OpenAIProvider:
         if tools:
             payload["tools"] = tools
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=15.0)) as client:
-            async with client.stream(
-                "POST", f"{self.base_url.rstrip('/')}/chat/completions", json=payload, headers=headers
-            ) as response:
-                if response.status_code != 200:
-                    body = (await response.aread()).decode(errors="replace")[:500]
-                    raise ProviderError(f"HTTP {response.status_code}: {body}")
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[len("data:") :].strip()
-                    if data == "[DONE]":
-                        return
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    for delta in _parse_chunk(chunk):
-                        yield delta
+        client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=15.0))
+        async with client, client.stream(
+            "POST", f"{self.base_url.rstrip('/')}/chat/completions", json=payload, headers=headers
+        ) as response:
+            if response.status_code != 200:
+                body = (await response.aread()).decode(errors="replace")[:500]
+                raise ProviderError(f"HTTP {response.status_code}: {body}")
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                for delta in _parse_chunk(chunk):
+                    yield delta
 
 
 def _parse_chunk(chunk: dict[str, Any]) -> list[Delta]:
