@@ -210,7 +210,7 @@ through rather than in each caller.
 
 What a call shows is that line, then its arguments — the ones the account did
 not already name, so nothing is printed twice — one row each, folded past
-`MAX_DETAIL_ROWS` until `enter` (on an empty prompt) opens them. The account is
+`MAX_DETAIL_ROWS` until `enter` on the block opens them. The account is
 read out of the call's arguments rather than from the tool that ran it, so a
 call the run has no tool for still shows the line the model wrote it.
 
@@ -239,9 +239,9 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
 - **thinking** (`💭 thinking`, secondary) — the model's reasoning, streaming in
   as it thinks;
 - **tool** (`⚙ bash · check the tests still pass`, primary) — the account the
-  model gave the call, then the arguments the call was given (one row each,
-  folded past the first few until `enter` opens them), then the output behind
-  `ctrl+t`;
+  model gave the call, then the arguments the call was given, then the output
+  it holds back behind a `… hidden — enter to show it` note until `enter` on
+  the block opens it;
 - **output** (default) — the model's answer, rendered as **markdown** while it
   streams (Textual's own `Markdown` widget: headings, lists, links, fenced
   code); every line the model wrote stays its own line;
@@ -249,13 +249,14 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
 
 | key | action |
 |---|---|
-| `enter` | send |
+| `enter` | send (in the prompt) · widen the block (in the transcript) |
+| `tab` / `shift+tab` | the door between the prompt and the transcript (either way) |
+| `up` / `down` | block to block in the transcript, stopping at either end (in the prompt: cursor) |
 | `ctrl+j` | newline (multi-line messages) |
 | `ctrl+p` / `ctrl+n` | prompt history |
 | `ctrl+a` / `ctrl+e` | start / end of the line (stock `TextArea` emacs keys) |
 | `ctrl+k` / `ctrl+w` / `ctrl+u` | kill to end / word / start (stock `TextArea`) |
 | `ctrl+z` / `ctrl+y` | undo / redo |
-| `ctrl+t` | tool trace: show the output behind each call, or only its one line |
 | `ctrl+c` | interrupt the agent / clear the prompt |
 | `ctrl+d` | quit |
 | mouse wheel | scroll the conversation back / forward |
@@ -266,11 +267,20 @@ the follow. The prompt box starts at one row and grows with your text (wrapped
 rows count too) up to five, then scrolls inside itself so a long paste can't
 eat the transcript.
 
-By default a tool block is one line — what the model said the call was for —
-with the output held back behind a `… hidden — ctrl+t to show it` note. `ctrl+t`
-(`/trace [on|off]` in line mode) flips the whole transcript, including what
-is already on screen, and errors are shown either way. The session log always
-keeps both, so nothing is lost by reading the short version.
+The transcript is a buffer you can read in, not just watch: `tab` (or
+`shift+tab`) is the door between it and the prompt, pressing either way — into
+the transcript onto the block nearest the bottom, where your eye already is,
+and back out again. The arrows walk from block to block, stopping at either end
+rather than looping round, the transcript scrolls to keep the focused one in
+view, and its left border lights up so the focus is never a guess. `enter` on
+a tool block widens it through the three shapes an output has — folded, then
+as much output as the viewport holds (the rest behind a `… N more lines`
+marker), then all of it, then folded again. An open block keeps its border lit
+in the success green, so what you unfolded stays findable once the focus moves
+on. Errors are shown either way.
+The session log always keeps everything, so nothing is lost by reading the
+short version; line mode has no blocks to open, so it prints the call and
+leaves the output to the log.
 
 You can keep typing while the agent works (anything you send queues until
 the turn ends); `ctrl+c` interrupts and repairs the session (dangling tool
@@ -278,7 +288,7 @@ calls get an "interrupted" result). Multi-line pastes arrive via bracketed
 paste and land in the prompt intact.
 
 REPL commands: `/help`, `/tools`, `/new` (fresh session + fresh stats),
-`/resume [id]` (pick up a stored session), `/trace [on|off]`, `/exit`.
+`/resume [id]` (pick up a stored session), `/exit`.
 
 ## Tests
 

@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from manivelle.agent import Agent
 from manivelle.session import Session, list_sessions
 from manivelle.tui import (
+    MAX_DETAIL_ROWS,
     MAX_PROMPT_ROWS,
     Assistant,
     Block,
@@ -21,7 +22,6 @@ from manivelle.tui import (
     PromptArea,
     PromptHistory,
     SessionPicker,
-    details_of,
 )
 from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
@@ -90,6 +90,23 @@ def _blocks(app: ManivelleApp, kind: str) -> list[Block]:
     return list(app.query(f".{kind}"))
 
 
+async def _focus_on(pilot, block: Block) -> None:
+    """Tab into the transcript, then walk the focus onto `block` — the nearest
+    way from wherever `tab` lands, which is the block nearest the bottom.
+    Already in the transcript? Just walk; tabbing again would leave it."""
+    blocks = list(pilot.app.query(".block"))
+    if not pilot.app.focused.has_class("block"):
+        await pilot.press("tab")
+        await pilot.pause()
+    step = "up" if blocks.index(block) <= blocks.index(pilot.app.focused) else "down"
+    for _ in range(50):
+        if pilot.app.focused is block:
+            return
+        await pilot.press(step)
+        await pilot.pause()
+    raise AssertionError("the focus never reached the block")
+
+
 def _block_text(root) -> str:
     """A mounted widget's text, leaf renderables included (what the reader sees)."""
     import io
@@ -142,6 +159,27 @@ async def test_streamed_output_keeps_every_line_its_own() -> None:
             assert app.query_one("#prompt", PromptArea).text == ""
 
 
+async def test_output_takes_exactly_the_rows_it_writes() -> None:
+    """A block is as tall as its text: no blank row after the answer. Textual
+    ends every markdown block with one, which reads as a stray line — the gap
+    *between* paragraphs is prose and stays."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), []))
+        async with app.run_test(size=(80, 24)) as pilot:
+            async def height_of(text: str) -> int:
+                md = Assistant()
+                await app.query_one("#transcript").mount(md)
+                await md.feed(text)
+                await md.close()
+                await pilot.pause()
+                return md.region.height
+
+            assert await height_of("one\n") == 1  # a line is a row
+            assert await height_of("one\ntwo\n") == 2  # ... two lines, two rows
+            assert await height_of("```\ncode\n```\n") == 3  # a fence too
+            assert await height_of("a\n\nb\n") == 3  # two paragraphs keep their gap
+
+
 async def test_the_three_kinds_get_their_own_blocks() -> None:
     """Thinking, tool call, and output are separate blocks — the transcript
     differentiates them by widget, not by ANSI escapes inside one buffer."""
@@ -184,26 +222,60 @@ async def test_a_tool_block_shows_its_intent_and_hides_the_output() -> None:
             assert "hidden" in rendered  # but the reader is told what is behind it
 
 
-async def test_ctrl_t_shows_the_trace_for_the_whole_transcript() -> None:
-    """The toggle is live, not just for what comes next: every block on screen
-    flips, and flipping back hides the output again."""
+async def test_tab_walks_the_transcript_and_enter_opens_a_block() -> None:
+    """The transcript is a buffer: tab lands the focus in it, the arrows move
+    from block to block, and enter on a tool block opens it — the output it
+    holds back, and the arguments folded past the first few."""
     with tempfile.TemporaryDirectory() as tmp:
-        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        agent = _agent(
+            Path(tmp),
+            [[_call_delta("hey"), Delta(text="done")], [Delta(text="again")]],
+            tools=[Echo()],
+        )
         app = ManivelleApp(agent)
         async with app.run_test(size=(80, 24)) as pilot:
             await _send(app, pilot, "go")
             tool = _blocks(app, "tool")[0]
+            app._turn = None  # the turn is done: enter below must not start another
             assert "echo: hey" not in _block_text(tool)
-            await pilot.press("ctrl+t")
+            await _focus_on(pilot, tool)  # tab into the transcript, then down to the block
+            await pilot.press("enter")  # folded → partial: the output is out
             await pilot.pause()
-            assert tool.trace and "echo: hey" in _block_text(tool)
-            assert any("tool trace on" in block.source for block in _blocks(app, "notice"))
-            await pilot.press("ctrl+t")
+            assert "echo: hey" in _block_text(tool)
+            assert app._turn is None  # ... and the focus took the enter, not the prompt
+            await pilot.press("enter")  # ... and back in: one line of output is one step
             await pilot.pause()
-            assert not tool.trace and "echo: hey" not in _block_text(tool)
+            assert "echo: hey" not in _block_text(tool)  # folded again
+            await pilot.press("up")
+            await pilot.pause()
+            assert app.focused is not tool  # the arrows went back up, not into the prompt
 
 
-async def test_an_error_is_shown_whether_the_trace_is_on_or_not() -> None:
+async def test_an_opened_block_gets_the_room_it_asks_for() -> None:
+    """Opening a block is a height change, not just a repaint: the box grows to
+    the output it now shows (and shrinks back), or the new lines are cut off."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            tool = await app._add_tool_call(ToolCall(id="c1", name="echo", arguments='{"text": "x"}'))
+            tool.set("\n".join(f"line {i}" for i in range(20)))
+            await pilot.pause()
+            folded = tool.region.height
+            await _focus_on(pilot, tool)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert tool.open
+            assert tool.region.height > folded  # ... the block grew on screen
+            assert tool.has_class("open")  # ... and it is marked as open
+            for _ in range(2):  # the rest of the walk, back to folded
+                await pilot.press("enter")
+                await pilot.pause()
+            assert tool.region.height == folded  # ... and folded back
+            assert not tool.has_class("open")  # ... marker and all
+
+
+async def test_an_error_is_shown_whether_the_block_is_open_or_not() -> None:
     """A failed call is the one output worth reading without asking for it."""
     with tempfile.TemporaryDirectory() as tmp:
         agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
@@ -212,22 +284,6 @@ async def test_an_error_is_shown_whether_the_trace_is_on_or_not() -> None:
             tool = await app._add_tool_call(ToolCall(id="c9", name="echo", arguments='{"text": "x"}'))
             tool.set("Error: boom")
             assert "Error: boom" in _block_text(tool)
-
-
-async def test_the_trace_toggle_survives_into_a_restored_transcript() -> None:
-    """Replaying a session keeps whatever the reader last chose."""
-    with tempfile.TemporaryDirectory() as tmp:
-        original = _restored_agent(Path(tmp))
-        agent = _agent(Path(tmp), [[Delta(text="continued\n")]])
-        agent.adopt_session(Session.open(original.session.path))
-        app = ManivelleApp(agent)
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            assert "echo: hi" not in _block_text(_blocks(app, "tool")[0])  # off by default
-            await pilot.press("ctrl+t")
-            await pilot.pause()
-            tool = _blocks(app, "tool")[0]
-            assert tool.trace and "echo: hi" in _block_text(tool)
 
 
 async def test_history_up_down_in_the_app() -> None:
@@ -277,6 +333,22 @@ async def test_slash_command_runs_without_a_turn() -> None:
             await pilot.pause()
             assert app._turn is None  # commands never start a turn
             assert any("/tools" in block.source for block in _blocks(app, "notice"))
+
+
+async def test_a_command_answers_in_one_block() -> None:
+    """/help is five lines of one answer, not five panels: the transcript gets
+    one notice per command however long it runs to."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), []))
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.query_one("#prompt", PromptArea).insert("/help")
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+            answers = [block for block in _blocks(app, "notice")]
+            assert len(answers) == 1
+            assert answers[0].source.splitlines()[0] == "/help    show this help"
+            assert "/exit" in answers[0].source  # ... all of it, in that one block
 
 
 async def test_ctrl_c_interrupts_and_repairs_session() -> None:
@@ -504,42 +576,143 @@ async def test_the_picker_can_be_cancelled() -> None:
             await pilot.pause()
             assert app.chosen is None
 
-async def test_a_tool_block_folds_its_arguments_and_enter_opens_them() -> None:
-    """The head is the account and never repeats itself; the argument the head
-    did not show stays a row of its own, and enter opens the folded ones."""
+
+async def test_enter_walks_a_tool_block_through_its_three_shapes() -> None:
+    """A long output has three shapes and enter walks them: folded, then as much
+    as the viewport holds (the rest still behind a marker), then all of it — and
+    the next enter folds it away again."""
     with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[_call_delta("hey"), Delta(text="done")]], tools=[Echo()])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            tool = await app._add_tool_call(ToolCall(id="c1", name="echo", arguments='{"text": "x"}'))
+            tool.set("\n".join(f"line {i}" for i in range(200)))
+            await pilot.pause()
+            await _focus_on(pilot, tool)
+            await pilot.press("enter")  # folded → partial
+            await pilot.pause()
+            await pilot.pause()
+            partial = _block_text(tool)
+            assert "line 199" not in partial  # the tail is still held back
+            assert "182 more lines" in partial  # ... and the marker says how many
+            assert tool.shown == "partial"
+            await pilot.press("enter")  # partial → open
+            await pilot.pause()
+            assert tool.shown == "open"
+            assert "line 199" in _block_text(tool)  # the whole trace, marker gone
+            await pilot.press("enter")  # open → folded
+            await pilot.pause()
+            assert tool.shown == "folded"
+            assert "hidden" in _block_text(tool)
+
+
+async def test_expanding_a_block_does_not_move_the_view() -> None:
+    """The reader is reading *here*: widening a block grows the content, and the
+    transcript must not take that as new output and scroll to the tail."""
+    with tempfile.TemporaryDirectory() as tmp:
+        filler = "\n".join(f"filler {i}" for i in range(30))
         agent = _agent(
             Path(tmp),
-            [
-                [
-                    Delta(
-                        tool_call=ToolCallDelta(
-                            index=0,
-                            id="c1",
-                            name="echo",
-                            arguments=json.dumps(
-                                {
-                                    "text": "hey",
-                                    "limit": 3,
-                                    "intent": {"what": "echo it back", "where": "args.text"},
-                                }
-                            ),
-                        )
-                    ),
-                    Delta(text="done"),
-                ],
-                [Delta(text="again")],
-            ],
-            tools=[Echo()],
+            [[Delta(text=filler), Delta(tool_call=ToolCallDelta(index=0, id="c0", name="bash", arguments="{}"))]],
+            tools=[],
         )
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(70, 24)) as pilot:
+            await _send(app, pilot, "go")
+            transcript = app.query_one("#transcript")
+            tool = _blocks(app, "tool")[0]
+            tool.set("\n".join(f"output {i}" for i in range(40)))
+            await pilot.pause()
+            transcript.scroll_end(animate=False)  # parked on the tail, follow armed
+            await pilot.pause()
+            await _focus_on(pilot, tool)
+            parked = transcript.scroll_offset.y
+            head = tool.region.y
+            assert transcript.max_scroll_y > 0  # ... with somewhere to be dragged to
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.pause()
+            assert transcript.scroll_offset.y == parked  # the view stayed put
+            assert tool.region.y == head  # ... and the block did not slide off
+            assert not transcript._follow  # ... which is why the follow was let go
+
+
+async def test_the_arrows_stop_at_the_ends_and_tab_moves_between_areas() -> None:
+    """tab is the door between the prompt and the transcript, not a way to walk
+    the blocks; the arrows walk them and stop at either end, so the transcript
+    reads as a document and not a loop."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[Delta(text="hi\n")], [Delta(text="ho\n")]])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _send(app, pilot, "one")
+            await _send(app, pilot, "two")
+            prompt = app.query_one("#prompt")
+            blocks = list(app.query(".block"))
+            for key in ("tab", "shift+tab"):
+                await pilot.press(key)
+                await pilot.pause()
+                assert app.focused.has_class("block")  # either key opens the transcript
+                assert app.focused is blocks[-1]  # ... nearest the bottom, where the eye is
+                await pilot.press(key)
+                await pilot.pause()
+                assert app.focused is prompt  # ... and either key closes it again
+            await pilot.press("tab")
+            await pilot.pause()
+            for _ in range(len(blocks)):
+                await pilot.press("up")
+                await pilot.pause()
+            assert app.focused is blocks[0]  # clamped at the top, not around to the bottom
+            await pilot.press("tab")
+            await pilot.pause()
+            assert app.focused is prompt  # tab is the way out from anywhere in the buffer
+            await pilot.press("tab")
+            await pilot.pause()
+            for _ in range(len(blocks) + 2):
+                await pilot.press("down")
+                await pilot.pause()
+            assert app.focused is blocks[-1]  # ... and at the bottom, not round to the top
+
+
+async def test_enter_only_changes_a_block_that_holds_something_back() -> None:
+    """A block with nothing behind it does not light up: `enter` on a user
+    message, a thought, or a call with no output leaves the border as it was,
+    and a short output has one step, not two."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[Delta(text="prose"), _call_delta("hey"), Delta(text="done")]], tools=[Echo()])
         app = ManivelleApp(agent)
         async with app.run_test(size=(80, 24)) as pilot:
             await _send(app, pilot, "go")
-            tool = _blocks(app, "tool")[0]
-            assert details_of(tool.call, agent.tools) == ["limit=3"]  # the head's argument is not a row twice
-            assert "limit=3" in _block_text(tool)  # ... and that one row is on screen, without a marker
-            app._turn = None  # the turn above is this test's; entering below must not start another
-            await pilot.press("enter")  # nothing typed: enter opens the block, it does not send
+            user, tool = _blocks(app, "user")[0], _blocks(app, "tool")[0]
+            await _focus_on(pilot, user)
+            await pilot.press("enter")
             await pilot.pause()
-            assert not tool.arguments_folded  # ... which is what happened
-            assert app._turn is None  # and the empty prompt sent nothing
+            assert not user.has_class("open")  # nothing to show, so nothing lit
+            assert user.shown == "folded"
+            await _focus_on(pilot, tool)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert tool.has_class("open")  # one line held back: one step, and it counts
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not tool.has_class("open")  # ... and back, not a step that changes nothing
+
+
+async def test_a_tool_block_folds_more_than_it_shows_until_opened() -> None:
+    """A call with more arguments than the block shows keeps the rest behind a
+    marker; opening the block (focus on it, enter) shows every row."""
+    arguments = json.dumps({f"key{i}": i for i in range(MAX_DETAIL_ROWS + 2)})
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), [], tools=[]))
+        async with app.run_test(size=(80, 24)) as pilot:
+            tool = await app._add_tool_call(ToolCall(id="c1", name="unknown", arguments=arguments))
+            await pilot.pause()
+            folded = _block_text(tool)
+            assert f"key{MAX_DETAIL_ROWS}=" not in folded  # the rest is held back
+            assert "enter to show them" in folded  # ... and the marker says how
+            await _focus_on(pilot, tool)
+            await pilot.press("enter")
+            await pilot.pause()
+            opened = _block_text(tool)
+            assert f"key{MAX_DETAIL_ROWS}=" in opened  # opened: every row is there
+            assert "enter to show them" not in opened
