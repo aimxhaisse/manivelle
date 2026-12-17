@@ -18,6 +18,7 @@ src/manivelle/
   agent.py      the agent loop + plugin hook surface
   plugins.py    plugin loading & discovery
   ansi.py       colors for the plain terminal (print mode, line REPL)
+  motd.py       the animated logo an empty session opens with
   tui.py        full-screen TUI: Textual app, transcript blocks, prompt box
   cli.py        argument parsing, print mode, line-mode REPL
 ```
@@ -246,6 +247,13 @@ shape — a left border tinted by kind — so the eye sorts them at a glance:
   streams (Textual's own `Markdown` widget: headings, lists, links, fenced
   code); every line the model wrote stays its own line;
 - **notices** (warning/error) — compaction, errors, and whatever a `/command` says.
+
+An empty session opens with the **MOTD** (`motd.py`): the name drawn as ASCII
+art — five rows in a slanted face — with a comet of colour walking across it and
+back, over a line about what this is and where to start. It is a block of the
+buffer like any other — it scrolls with the transcript and `tab` lands on it —
+and it stops the moment the first thing is said, since a logo still waving under
+an answer is noise. A session with a log opens with its own history instead.
 
 | key | action |
 |---|---|
