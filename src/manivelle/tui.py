@@ -14,7 +14,7 @@ the whole transcript between the shape of the work and its details. Errors are
 shown either way: a failed call is worth reading without asking.
 
 Contents: `Spinner` (the non-TUI spinner, used by print mode and the line
-REPL), the display helpers shared with line mode (`stats_text`,
+REPL), the display helpers shared with line mode (`stats_text`, `ctx_meter`,
 `format_call`, `details_of`, `account_of`, `result_lines`, `trace_notice`,
 `print_sessions`, `run_command`),
 `PromptHistory`, the widgets (`Transcript`, `Assistant`, `Block`,
@@ -53,6 +53,9 @@ MAX_PROMPT_ROWS = 5  # the prompt box grows with content, up to this many rows
 MAX_DETAIL_ROWS = 6  # an argument block shows this many before the rest is folded away
 MAX_RESULT_LINES = 50  # tool output lines shown before the "… more" marker
 SPINNER_FRAME_SECONDS = 0.15
+METER_WIDTH = 10  # cells of the context meter in the header
+METER_FULL, METER_EMPTY = "█", "░"  # filled and unfilled meter cells
+METER_STOPS = ((0.0, "#3ec46d"), (0.5, "#d8bd3a"), (1.0, "#e0492f"))  # green → yellow → red
 
 HELP = """/help    show this help
 /tools   list registered tools
@@ -108,11 +111,59 @@ def _fmt_tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
-def stats_text(agent: Agent) -> str:
-    """One line of run stats, for the header and for print mode."""
+def _mix(a: str, b: str, t: float) -> str:
+    """Blend two hex colours, `t` of the way from `a` to `b`."""
+    ca = tuple(int(a[i : i + 2], 16) for i in (1, 3, 5))
+    cb = tuple(int(b[i : i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+
+def _meter_colour(fraction: float) -> str:
+    """The ramp's colour at `fraction` of the window — green while it is empty,
+    red once it is full, blended between two neighbouring stops."""
+    fraction = min(max(fraction, 0.0), 1.0)
+    for (lo, low), (hi, high) in zip(METER_STOPS, METER_STOPS[1:]):
+        if fraction <= hi:
+            return _mix(low, high, 0.0 if hi == lo else (fraction - lo) / (hi - lo))
+    return METER_STOPS[-1][1]
+
+
+def ctx_meter(agent: Agent) -> Text:
+    """The context window as a bar, `METER_WIDTH` cells filling green to red,
+    with the percentage behind it. No window to fill against: just the label."""
+    out = Text()
+    if not agent.context_window:
+        out.append("ctx off", style="dim")
+        return out
+    fraction = min(max(agent.stats.context_tokens / agent.context_window, 0.0), 1.0)
+    filled = round(fraction * METER_WIDTH) or bool(fraction)  # any context at all gets a cell
+    out.append("ctx ", style="dim")
+    for i in range(METER_WIDTH):
+        out.append(METER_FULL if i < filled else METER_EMPTY, style=_meter_colour((i + 1) / METER_WIDTH) if i < filled else "grey37")
+    out.append(f" {100 * fraction:.0f}%", style="bold")
+    return out
+
+
+def stats_parts(agent: Agent) -> tuple[str, str]:
+    """The stats line as the text on either side of the context meter — the
+    header styles the meter, print mode joins the line plain."""
     s = agent.stats
-    ctx = f"{100 * s.context_tokens / agent.context_window:.0f}%" if agent.context_window else "off"
-    return f"↑ {_fmt_tokens(s.prompt_tokens)}  ↓ {_fmt_tokens(s.completion_tokens)}  ·  ctx {ctx}  ·  {s.turns} turns  ·  {s.tool_calls} tools"
+    return (
+        f"↑ {_fmt_tokens(s.prompt_tokens)}  ↓ {_fmt_tokens(s.completion_tokens)}  ·  ",
+        f"·  {s.turns} turns  ·  {s.tool_calls} tools",
+    )
+
+
+def stats_text(agent: Agent, plain: bool = False) -> str:
+    """One line of run stats, for print mode and the tests. `plain` (the
+    default) draws the context window as a percentage rather than a bar."""
+    s = agent.stats
+    before, after = stats_parts(agent)
+    if plain:
+        meter = f"ctx {f'{100 * s.context_tokens / agent.context_window:.0f}%' if agent.context_window else 'off'}"
+    else:
+        meter = ctx_meter(agent).plain
+    return f"{before}{meter}  {after}"
 
 
 def print_sessions(directory: Path) -> None:
@@ -672,7 +723,10 @@ class ManivelleApp(App[None]):
         out.append("  ·  ")
         if self._busy:
             out.append(f"{Spinner.FRAMES[self._frame % len(Spinner.FRAMES)]} ", style="bold")
-        out.append(stats_text(self.agent))
+        before, after = stats_parts(self.agent)
+        out.append(before)
+        out.append_text(ctx_meter(self.agent))
+        out.append(f"  {after}")
         header.update(out)
 
     # -- input ----------------------------------------------------------------

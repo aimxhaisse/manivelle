@@ -5,7 +5,19 @@ from __future__ import annotations
 
 from manivelle.agent import Agent
 from manivelle.session import Session
-from manivelle.tui import details_of, format_call, is_error_result, result_lines, stats_text, trace_notice
+from manivelle.tui import (
+    METER_FULL,
+    METER_STOPS,
+    METER_WIDTH,
+    _meter_colour,
+    ctx_meter,
+    details_of,
+    format_call,
+    is_error_result,
+    result_lines,
+    stats_text,
+    trace_notice,
+)
 from manivelle.types import Intent, ToolCall
 
 
@@ -106,3 +118,29 @@ def test_an_account_written_as_a_plain_string_still_renders() -> None:
 def test_the_trace_toggle_says_which_way_it_went() -> None:
     assert trace_notice(True) == "tool trace on: output shown"
     assert trace_notice(False) == "tool trace off: intents only"
+
+
+def test_the_context_meter_fills_green_to_red(tmp_path) -> None:
+    """The header's bar: `METER_WIDTH` cells filled to the window's share, the
+    percentage behind it — each cell coloured where it sits on the ramp, so the
+    empty ones are green and a full bar ends red."""
+    agent = Agent(SilentProvider(), cwd=tmp_path, tools=[], session=Session.create(tmp_path / "s"))
+    agent.context_window = 400_000
+
+    def meter(used: int) -> str:
+        agent.stats.context_tokens = used
+        return ctx_meter(agent).plain
+
+    assert meter(0) == "ctx ░░░░░░░░░░ 0%"
+    assert meter(200_000) == "ctx █████░░░░░ 50%"
+    assert meter(400_000) == f"ctx {METER_FULL * METER_WIDTH} 100%"
+    # the bar itself runs down the ramp: green at the start, red at the end
+    assert _meter_colour(0.0) == METER_STOPS[0][1]
+    assert _meter_colour(1.0) == METER_STOPS[-1][1]
+
+
+def test_a_windowless_run_has_no_meter_to_fill(tmp_path) -> None:
+    agent = Agent(SilentProvider(), cwd=tmp_path, tools=[], session=Session.create(tmp_path / "s"))
+    agent.context_window = 0
+    assert ctx_meter(agent).plain == "ctx off"
+    assert "ctx off" in stats_text(agent, plain=True)
