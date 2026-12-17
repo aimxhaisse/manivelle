@@ -162,7 +162,7 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
     finally:
         await spinner.stop()
     print()
-    print(f"{DIM}{stats_text(agent)}{RESET}", file=sys.stderr)
+    print(f"{DIM}{stats_text(agent, plain=True)}{RESET}", file=sys.stderr)
 
 
 def print_event(event: object, show_trace: bool = False, tools: dict[str, Any] | None = None) -> None:
@@ -266,7 +266,7 @@ async def line_repl(agent: Agent) -> None:
         finally:
             await spinner.stop()
         print()
-        print(f"{DIM}{stats_text(agent)}{RESET}")
+        print(f"{DIM}{stats_text(agent, plain=True)}{RESET}")
 
 
 async def repl(agent: Agent) -> None:
