@@ -364,7 +364,7 @@ def test_session_ignores_legacy_parent_fields(tmp_path: Path) -> None:
 
 
 def test_new_session_starts_a_fresh_log(tmp_path: Path) -> None:
-    from manivelle.tui import run_command
+    from manivelle.display import run_command
 
     provider = FakeProvider([[Delta(text="hi")], [Delta(text="hi")]])
     agent = make_agent(tmp_path, provider)
