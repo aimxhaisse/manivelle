@@ -1,6 +1,10 @@
 """Command-line interface: argument parsing, agent assembly, print mode,
 and the line-mode REPL (the full-screen TUI lives in tui.py).
 
+The two plain modes share their text with the TUI through `display`, so
+neither one imports Textual: it is loaded only in `repl` and `choose_session`,
+where there is actually a screen to draw on.
+
 Contents: `build_parser` and `make_agent` (flags, config file, env vars,
 and plugin discovery combined into a ready `Agent` — precedence is CLI flag
 > env var > config file > default), `resolve_session` for which conversation
@@ -25,15 +29,11 @@ from urllib.parse import urlparse
 
 from .agent import DEFAULT_SYSTEM, Agent
 from .ansi import BOLD, DIM, PROMPT, RED, RESET
-from .plugins import discover, load_plugin
-from .provider import OpenAIProvider, ProviderError
-from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
-from .tui import (
+from .display import (
     HELP,
     Spinner,
     details_of,
     format_call,
-    fullscreen_repl,
     is_error_result,
     print_sessions,
     result_lines,
@@ -41,6 +41,9 @@ from .tui import (
     run_command,
     stats_text,
 )
+from .plugins import discover, load_plugin
+from .provider import OpenAIProvider, ProviderError
+from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
 from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolError, ToolFinished, ToolStarted
 
 DEFAULT_CONFIG_PATH = Path("~/.config/manivelle/config.toml")
@@ -263,6 +266,8 @@ async def line_repl(agent: Agent) -> None:
 async def repl(agent: Agent) -> None:
     """Full-screen TUI on a terminal, plain line mode when piped."""
     if sys.stdout.isatty():
+        from .tui import fullscreen_repl  # textual only where there is a screen to fill
+
         await fullscreen_repl(agent)
     else:
         await line_repl(agent)

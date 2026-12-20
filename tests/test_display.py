@@ -1,11 +1,10 @@
-"""The display helpers shared by the TUI and line mode: the one line a tool
-call gets, the bounded result preview, and the stats line."""
+"""`manivelle.display`: the one line a tool call gets, the bounded result
+preview, and the stats line — the text both plain modes print and the TUI mounts."""
 
 from __future__ import annotations
 
 from manivelle.agent import Agent
-from manivelle.session import Session
-from manivelle.tui import (
+from manivelle.display import (
     METER_FULL,
     METER_STOPS,
     METER_WIDTH,
@@ -17,6 +16,7 @@ from manivelle.tui import (
     result_lines,
     stats_text,
 )
+from manivelle.session import Session
 from manivelle.types import Intent, ToolCall
 
 

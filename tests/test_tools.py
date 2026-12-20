@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
+from manivelle.display import details_of, format_call
 from manivelle.tools import (
     Bash,
     BashArgs,
@@ -23,7 +24,6 @@ from manivelle.tools import (
     Tool,
     ToolContext,
 )
-from manivelle.tui import details_of, format_call
 from manivelle.types import Intent, ToolCall
 
 
