@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "manivelle"
 version = "0.1.0"
-description = "A very minimal, extensible coding agent harness in Python (a pi clone)"
+description = "A very minimal, extensible coding agent harness in Python"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from manivelle import (
+    DEFAULT_SYSTEM,
     Agent,
     Delta,
     Session,
@@ -531,3 +532,15 @@ def test_a_repaired_log_survives_an_interrupt(tmp_path: Path) -> None:
     agent.session.append({"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "name": "echo", "arguments": "{}"}]})
     agent.session.repair()
     assert agent.session.entries[-1].message["tool_call_id"] == "c1"
+
+
+def test_the_working_directory_context_file_joins_the_system_prompt(tmp_path: Path) -> None:
+    """An `AGENT.md` in the working directory is read at startup and appended to
+    the system prompt under its own heading; without one, the prompt is the
+    default and nothing else. `PI.md` is not a context file any more."""
+    provider = FakeProvider([[Delta(text="ok")]])
+    assert make_agent(tmp_path, provider).system == DEFAULT_SYSTEM  # no file: the default, unadorned
+    (tmp_path / "AGENT.md").write_text("always use tabs")
+    assert make_agent(tmp_path, provider).system == f"{DEFAULT_SYSTEM}\n\n# AGENT.md\n\nalways use tabs"
+    (tmp_path / "PI.md").write_text("this should be ignored")
+    assert "this should be ignored" not in make_agent(tmp_path, provider).system

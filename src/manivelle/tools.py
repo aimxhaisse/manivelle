@@ -13,9 +13,9 @@ place of the raw trace — so a session can be read without replaying its output
 
 Contents: `ToolContext` (the cwd and path resolution a tool gets besides its
 arguments), the `Tool` base class (spec generation, validation, `run`), and
-the built-ins that mirror pi's defaults — `Bash`, `Read`, `Write`, `Edit` —
-collected in `DEFAULT_TOOLS`. Tool output is capped at `MAX_OUTPUT` characters
-before it goes back to the model.
+the built-ins a coding agent needs (`Bash`, `Read`, `Write`, `Edit`, collected in
+`DEFAULT_TOOLS`). Tool output is capped at `MAX_OUTPUT` characters before it goes
+back to the model.
 """
 
 from __future__ import annotations

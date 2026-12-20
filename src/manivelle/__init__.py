@@ -1,4 +1,4 @@
-"""manivelle: a very minimal, extensible coding agent harness (a pi clone in Python)."""
+"""manivelle: a very minimal, extensible coding agent harness in Python."""
 
 from .agent import DEFAULT_SYSTEM, Agent
 from .plugins import discover, discover_async, load_plugin, setup_plugin

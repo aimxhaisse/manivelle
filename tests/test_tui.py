@@ -7,13 +7,12 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
-from itertools import pairwise
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from manivelle.agent import Agent
-from manivelle.motd import ART, STRIDE, TAIL, WIDTH, wave
+from manivelle.motd import CALVIN, SPAN, TAIL, WIDTH, wave
 from manivelle.session import Session, list_sessions
 from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.tui import (
@@ -732,7 +731,7 @@ async def test_an_empty_session_opens_with_the_motd() -> None:
             motd = app.query_one(".motd")
             assert motd is list(app.query(".block"))[0]  # the first block in the transcript
             drawn = _block_text(motd)
-            assert all(row in drawn for row in ART)  # the logo, every row of the art
+            assert all(row in drawn for row in CALVIN)  # the logo, every row of the art
             assert "/help" in drawn  # ... and where to start from
 
 
@@ -770,20 +769,19 @@ async def test_a_restored_session_opens_with_its_own_history() -> None:
             assert _blocks(app, "user")[0].source == "do the thing"  # the conversation instead
 
 
-def test_the_comet_walks_the_logo_and_back() -> None:
-    """The frames: every one is the whole art with the comet on it, walking across
-    the columns and back, its tail in the ramp's colours."""
-    sweep = 2 * WIDTH // STRIDE  # the walk, across the logo and back
-    drawn = [wave(step) for step in range(sweep)]
-    assert all(frame.art == ART for frame in drawn)  # the logo is always there to read
-    assert all(len(frame.styles) == WIDTH for frame in drawn)  # one style per column
-    assert all(len(row) == WIDTH for row in ART)  # ... and every row as wide as the walk
-    lit = [[i for i, style in enumerate(frame.styles) if style] for frame in drawn]
-    assert all(cells == list(range(cells[0], cells[-1] + 1)) for cells in lit)  # the comet is contiguous
-    assert all(len(cells) <= TAIL for cells in lit)  # ... and no longer than its tail
-    heads = [cells[-1] for cells in lit]  # the comet's head, column by column
-    turn = heads.index(max(heads))  # where it turned round, at the far end of the logo
-    assert all(later > sooner for sooner, later in pairwise(heads[: turn + 1]))  # out across the logo
-    assert all(sooner > later for sooner, later in pairwise(heads[turn:]))  # ... and back
-    assert max(heads) >= WIDTH - STRIDE  # ... and it reaches the end, not short of it
+def test_the_light_walks_the_name_and_back() -> None:
+    """The frames: every one is the whole name with a band of light on it, up to
+    `TAIL` columns wide, its bright head one column further along each step — and
+    wrapping, so the greeting breathes rather than blinks."""
+    drawn = [wave(step) for step in range(SPAN)]
+    assert all(frame.art == CALVIN for frame in drawn)  # the name is always there to read
+    assert all(len(row) == WIDTH for row in CALVIN)  # ... and every row as wide as the walk
+    lit = [tuple(i for i, style in enumerate(frame.styles) if style) for frame in drawn]
+    assert all(0 <= column < WIDTH for cells in lit for column in cells)  # only columns of the name light up
+    assert all(len(cells) <= TAIL for cells in lit)  # ... and never more of them than the band
+    assert all(cells == tuple(range(cells[0], cells[0] + len(cells))) for cells in lit if cells)  # the band is contiguous
+    heads = [cells[0] for cells in lit if cells]  # the head, column by column: brightest, walking right
+    assert heads == list(range(WIDTH)) + [0] * (SPAN - WIDTH - 1)  # across the name, then wrapped back to its start
+    assert () in lit  # ... and one step where the band is entirely off the name, so the light goes out between crossings
+    assert len({frame.styles for frame in drawn}) > 1  # it moves: an animation, not a still
     assert drawn[0] == wave(0)  # a frame is a function of its step, not of the walk

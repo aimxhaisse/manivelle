@@ -5,10 +5,11 @@ scrolls, wraps, and is read like the rest of it — but it is drawn rather than
 logged: nothing here belongs to the conversation, so nothing here goes into the
 session document or back to the model.
 
-The logo is ASCII art (`ART`, five rows of the name in a slanted face), and the
-animation is a comet on it: a lit head walking across the columns and back, its
-tail fading out behind it. A frame is a function of its step alone (`wave`), so
-the animation needs no state — `Motd` counts steps and draws, and stops counting
+The logo is the name in a compact face (`CALVIN`, three rows of figlet's
+`calvin_s`), and the animation is a light rolling through it: a band of `TAIL`
+columns lit, its leading edge at `step`, so each letter brightens as it arrives
+and dims behind it. A frame is a function of its step alone (`wave`), so the
+animation needs no state — `Motd` counts steps and draws, and stops counting
 when the conversation starts, since a logo still waving under an answer would be
 noise rather than a greeting.
 """
@@ -21,52 +22,47 @@ from rich.text import Text
 from textual.widgets import Static
 
 NAME = "manivelle"
-
-
-def _fade(t: float) -> str:
-    """The tail's colour at `t` of its length, from the head's white to the green."""
-    start = tuple(int(HEAD[i : i + 2], 16) for i in (1, 3, 5))
-    end = tuple(int(TRAIL[i : i + 2], 16) for i in (1, 3, 5))
-    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(start, end, strict=True))
-
-
-# The name in a slanted face (figlet's `slant`): the rows the logo is drawn from,
-# padded to one width so every column of the block is a column of the comet's walk.
-ART = (
-    '                          _            ____   ',
-    '   ____ ___  ____ _____  (_)   _____  / / /__ ',
-    '  / __ `__ \\/ __ `/ __ \\/ / | / / _ \\/ / / _ \\',
-    ' / / / / / / /_/ / / / / /| |/ /  __/ / /  __/',
-    '/_/ /_/ /_/\\__,_/_/ /_/_/ |___/\\___/_/_/\\___/ ',
-)
-WIDTH = max(len(row) for row in ART)  # the columns the comet walks
-TAIL = 12  # columns the comet's tail runs over
-HEAD, TRAIL = "#f4f7e6", "#1f7a4d"  # the head, near white, and the far end of the tail
-RAMP = tuple(_fade(index / (TAIL - 1)) for index in range(TAIL))  # head → tail, one colour a column
-FRAME_SECONDS = 0.1  # how often the comet steps
-STRIDE = 3  # columns it walks per step: a sweep of the logo in about a second and a half
-INTRO = "a minimal, extensible coding agent — a pi clone in Python"
+INTRO = "a minimal, extensible coding agent — a crank handle for your machine"
 HINTS = (
     "ask anything, or steer it at the files in this directory",
     "/help for the commands · /tools for what it can do · ctrl+d to quit",
 )
 
+HEAD, TRAIL = "#f4f7e6", "#1f7a4d"  # the near-white of a lit head, and the far end of the tail
+TAIL = 12  # columns the light's band runs over
+FRAME_SECONDS = 0.1  # how often the light steps
+
+
+def _fade(t: float) -> str:
+    """The band's colour at `t` of its length, from the head's near-white to the green."""
+    start = tuple(int(HEAD[i : i + 2], 16) for i in (1, 3, 5))
+    end = tuple(int(TRAIL[i : i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(start, end, strict=True))
+
+
+RAMP = tuple(_fade(index / (TAIL - 1)) for index in range(TAIL))  # head → tail, one colour a column
+
+CALVIN = (  # the name in figlet's `calvin_s`: three rows, and every one of them readable
+    "┌┬┐┌─┐┌┐┌┬┬  ┬┌─┐┬  ┬  ┌─┐",
+    "│││├─┤││││└┐┌┘├┤ │  │  ├┤ ",
+    "┴ ┴┴ ┴┘└┘┴ └┘ └─┘┴─┘┴─┘└─┘",
+)
+WIDTH = max(len(row) for row in CALVIN)  # the columns the light walks
+SPAN = WIDTH + TAIL  # one crossing: across the name, and the blank after it before it comes back
+
 
 @dataclass(frozen=True, slots=True)
 class Frame:
-    """One drawing of the logo: the art as it is now, and the style each column
-    is lit with ("" for a column the comet has not reached)."""
+    """One drawing of the logo: the rows as they are now, and the style each column
+    is lit with (`None` for a column the light has not reached)."""
 
     step: int
     art: tuple[str, ...]
-    styles: tuple[str, ...]
+    styles: tuple[str | None, ...]
 
     def rich(self) -> Text:
-        """This frame as a renderable: the rows, each column in its own colour.
-
-        Runs of equally lit columns are appended as one span, so a frame is a
-        handful of spans rather than one per cell.
-        """
+        """This frame as a renderable: the rows, each run of equally lit columns as
+        one span, so a frame is a handful of spans rather than one per cell."""
         out = Text(no_wrap=True)
         for row, line in enumerate(self.art):
             if row:
@@ -80,26 +76,23 @@ class Frame:
 
 
 def wave(step: int) -> Frame:
-    """The logo at one step: the comet at `head`, its `TAIL` columns behind it
-    lit and fading, the rest of the art at rest.
+    """The logo at one step: the band's leading edge at `column == step`, the
+    `TAIL` columns behind it lit and fading back to the green, the rest of the art
+    at rest.
 
-    The head walks across the logo and back — one sweep is `2 * WIDTH` steps of
-    `STRIDE` columns — and the step alone decides where it is, so a frame is a
-    pure function of its number and nothing is carried between them.
+    The band wraps, so the greeting breathes rather than blinks — and the step
+    alone decides where it is, so a frame is a pure function of its number and
+    nothing is carried between them.
     """
-    sweep = 2 * WIDTH
-    phase = (step * STRIDE) % sweep
-    head = phase if phase < WIDTH else sweep - phase  # across, and back
-    styles = [
-        RAMP[behind] if 0 <= behind < TAIL else ""  # the comet, and nothing else
-        for behind in (head - column for column in range(WIDTH))
-    ]
-    return Frame(step=step, art=ART, styles=tuple(styles))
+    columns = tuple(
+        RAMP[behind] if (behind := (column - step) % SPAN) < TAIL else None for column in range(WIDTH)
+    )
+    return Frame(step=step % SPAN, art=CALVIN, styles=columns)
 
 
 class Motd(Static):
-    """The greeting block: the animated logo over what this is and where to
-    start from.
+    """The greeting block: the animated logo over what this is and where to start
+    from.
 
     An ordinary block — the same shape as the others, a stop the transcript's
     focus walks to, part of the buffer that scrolls — except that it repaints
@@ -111,7 +104,7 @@ class Motd(Static):
 
     def __init__(self) -> None:
         super().__init__(classes="block motd")
-        self._step = 0  # how far the comet has walked
+        self._step = 0  # how far the light has walked
 
     def on_mount(self) -> None:
         self.set_interval(FRAME_SECONDS, self._next_frame)
@@ -133,6 +126,12 @@ class Motd(Static):
         return out
 
     def settle(self) -> None:
-        """Stop the animation: the conversation has started, the logo is done."""
+        """Stop the animation: the conversation has started, the logo is done.
+
+        It stops where it stood rather than snapping back to the start: the
+        greeting was read in whatever shape it had reached, and a logo that jumped
+        as you started typing would be worse than one that froze.
+        """
         for timer in list(self._timers):  # Textual keeps a widget's timers here
             timer.stop()
+        self.refresh()

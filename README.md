@@ -17,8 +17,8 @@ manivelle -m llama3.1 --base-url http://localhost:11434/v1
 Works with any OpenAI-compatible endpoint. Config lives in
 `~/.config/manivelle/config.toml` (see `config.example.toml`); precedence:
 CLI flags > env vars (`MANIVELLE_API_KEY`/`_MODEL`/`_BASE_URL`) > config >
-defaults. `PI.md` or `AGENT.md` in the working directory is appended to the
-system prompt.
+defaults. An `AGENT.md` in the working directory is appended to the system
+prompt.
 
 ## Sessions
 
@@ -30,7 +30,7 @@ manivelle --continue    # the most recent one
 manivelle --resume      # pick one from a menu
 ```
 
-Context auto-compacts (pi-style) once it reaches `compact_at` of
+Context auto-compacts once it reaches `compact_at` of
 `context_window`; set `context_window = 0` to disable.
 
 ## Extending
