@@ -53,6 +53,7 @@ from .display import (
     result_lines,
     resume_latest,
     run_command,
+    sandbox_note,
     stats_parts,
 )
 from .motd import Motd
@@ -655,6 +656,8 @@ class ManivelleApp(App[None]):
         out.append("◆ manivelle", style="bold")
         out.append(f"  {self.agent.provider.model} · {self.agent.session.id[:8]}", style="dim")
         out.append("  ·  ")
+        if note := sandbox_note(self.agent):
+            out.append(f"{note}  ·  ", style="dim")
         if self._busy:
             out.append(f"{Spinner.FRAMES[self._frame % len(Spinner.FRAMES)]} ", style="bold")
         before, after = stats_parts(self.agent)

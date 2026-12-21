@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 from .agent import DEFAULT_SYSTEM, Agent
 from .ansi import BOLD, DIM, PROMPT, RED, RESET
+from .bootstrap import Bootstrap
 from .display import (
     HELP,
     Spinner,
@@ -39,6 +40,7 @@ from .display import (
     result_lines,
     resume_latest,
     run_command,
+    sandbox_note,
     stats_text,
 )
 from .plugins import discover, load_plugin
@@ -74,6 +76,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list", action="store_true", dest="list_sessions", help="list stored sessions and exit")
     parser.add_argument("--system", default=DEFAULT_SYSTEM, help="override the system prompt")
+    parser.add_argument(
+        "--sandbox",
+        dest="sandbox",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the whole process under bubblewrap, re-execing into it (default: on Linux where bwrap is installed)",
+    )
     return parser
 
 
@@ -105,6 +114,21 @@ def resolve_provider(args: argparse.Namespace, cfg: dict[str, Any]) -> OpenAIPro
     if not api_key and urlparse(base_url).hostname not in LOCAL_HOSTS:
         sys.exit("manivelle: no API key. Set MANIVELLE_API_KEY, put api_key in the config file, or use a local --base-url.")
     return OpenAIProvider(model=model, api_key=api_key, base_url=base_url)
+
+
+def resolve_flag(args: argparse.Namespace, cfg: dict[str, Any], name: str, env_var: str, default: bool) -> bool:
+    """A three-state flag (CLI > env > config > default).
+
+    `argparse.BooleanOptionalAction` yields `True`/`False` for an explicit flag
+    and `None` for none, which is what makes "the user said --no-sandbox"
+    distinguishable from "the user said nothing".
+    """
+    given = getattr(args, name)
+    if given is not None:
+        return bool(given)
+    if (from_env := os.environ.get(env_var)) is not None:
+        return from_env.strip().lower() not in ("0", "false", "no", "")
+    return bool(cfg.get(name, default))
 
 
 def sessions_dir() -> Path:
@@ -142,6 +166,7 @@ def make_agent(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> A
         context_window=cfg.get("context_window", 400_000),
         compact_at=cfg.get("compact_at", 0.85),
         compact_keep=cfg.get("compact_keep", 6),
+        sandbox=resolve_flag(args, cfg, "sandbox", "MANIVELLE_SANDBOX", True),
     )
     resolve_session(args, agent)
     for extension in args.extension:
@@ -218,7 +243,12 @@ def resume_session(agent: Agent, needle: str) -> None:
 
 
 async def line_repl(agent: Agent) -> None:
-    print(f"{BOLD}manivelle{RESET} {DIM}model={agent.provider.model} base={agent.provider.base_url} cwd={agent.cwd}{RESET}")
+    sandbox = sandbox_note(agent)
+    mode = f" {sandbox}" if sandbox else ""
+    print(
+        f"{BOLD}manivelle{RESET} {DIM}model={agent.provider.model} base={agent.provider.base_url} "
+        f"cwd={agent.cwd}{mode}{RESET}"
+    )
     print(f"{DIM}session: {agent.session.id[:12]} · {agent.session.path}{RESET}")
     if agent.session.entries:
         print_session_log(agent)  # a restored session shows what it already holds
@@ -311,6 +341,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.list_sessions:
         print_sessions(directory)
         return
+    # Before anything reads the API key: an unsandboxed process never holds it.
+    # `reexec` replaces this process on success, so nothing below runs until we
+    # are inside; if it returns, the sandbox was unavailable and we say so.
+    bootstrap = Bootstrap(Path.cwd(), enabled=bool(args.sandbox))
+    bootstrap.reexec()
+    if reason := bootstrap.downgrade_reason():
+        print(f"{DIM}running unsandboxed: {reason}{RESET}", file=sys.stderr)
     cfg = load_config(args.config)
     try:
         agent = make_agent(args, cfg)

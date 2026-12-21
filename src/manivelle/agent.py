@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .provider import Provider, ProviderError
+from .sandbox import Sandbox
 from .session import Session, SessionError, find_session
 from .tools import DEFAULT_TOOLS, Tool, ToolContext
 from .types import (
@@ -120,17 +121,20 @@ class Agent:
         context_window: int = 400_000,
         compact_at: float = 0.85,
         compact_keep: int = 6,
+        sandbox: bool = True,
     ) -> None:
         self.provider = provider
         self.cwd = cwd or Path.cwd()
         self._sessions_dir = self.cwd / ".manivelle" / "sessions"
         self.session = session or Session.create(self._sessions_dir)
         self.stats = Stats()
-        self.system = self._build_system(system)
         self.context_window = context_window
         self.compact_at = compact_at
         self.compact_keep = compact_keep
-        self.ctx = ToolContext(self.cwd)
+        self.ctx = ToolContext(self.cwd, Sandbox(self.cwd, writable=self.cwd if sandbox else None))
+        # The system prompt is built after the sandbox: what it has to say about the
+        # mount view depends on whether there is one.
+        self.system = self._build_system(system)
         self.tools: dict[str, Tool[Any]] = {}
         self._stats_dirty = False  # accounting changed since the last write? (see remember)
         self._hooks: dict[str, list[Callable[..., Any]]] = defaultdict(list)
@@ -389,9 +393,9 @@ class Agent:
         return result
 
     def _build_system(self, base: str) -> str:
-        parts = [base]
+        parts = [base, self.ctx.sandbox.note()]
         for name in ContextFileNames:
             context_file = self.cwd / name
             if context_file.is_file():
                 parts.append(f"# {name}\n\n{context_file.read_text(errors='replace')}")
-        return "\n\n".join(parts)
+        return "\n\n".join(part for part in parts if part)

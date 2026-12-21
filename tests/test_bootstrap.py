@@ -1,0 +1,187 @@
+"""The bootstrap that re-execs manivelle into a sandbox before it does any work.
+
+The argv is pure and needs no kernel; the live tests check what only a real
+process can settle — that the marker ends the recursion, and that the code the
+interpreter runs is mounted wherever it happens to live.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from manivelle.bootstrap import SANDBOXED_ENV, Bootstrap
+from manivelle.sandbox import BWRAP, CACHEDIRS, CONFIG
+
+
+def test_the_bootstrap_reexecs_the_same_interpreter_on_the_same_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`sys.executable -m manivelle.cli`, not a path.
+
+    That is what makes the bootstrap work for an editable install, a venv, or a
+    site-packages install alike: the interpreter already knows where the package
+    is, and asking again would only add a way to be wrong.
+
+    The user's own arguments come after it, or the re-exec would start an empty
+    REPL and swallow the prompt.
+    """
+    monkeypatch.setattr(sys, "argv", ["manivelle", "fix the failing test"])
+    argv = Bootstrap(tmp_path).argv()
+    assert argv[0] == BWRAP
+    head = argv.index(sys.executable)
+    assert argv[head : head + 3] == [sys.executable, "-m", "manivelle.cli"]
+    assert argv[head + 3 :] == ["fix the failing test"]  # argv entries keep their spacing
+
+
+def test_the_marker_ends_the_recursion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sandboxed process must not sandbox itself again."""
+    monkeypatch.setenv(SANDBOXED_ENV, "1")
+    assert Bootstrap(tmp_path).sandboxed
+    assert not Bootstrap(tmp_path).available()
+
+
+def test_the_project_is_writable_and_nothing_else_is_mounted(tmp_path: Path) -> None:
+    """An allowlist: the project is the only writable thing, and `/` is never bound.
+
+    Binding `/` read-only would put the whole filesystem back — the thing this
+    policy exists to keep out.
+    """
+    argv = Bootstrap(tmp_path).argv()
+    assert ["--ro-bind", "/", "/"] not in [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert argv[argv.index("--bind") : argv.index("--bind") + 3] == ["--bind", str(tmp_path), str(tmp_path)]
+    assert "--dev" in argv and "--proc" in argv  # and the terminal still works inside
+
+
+def test_the_venv_is_locked_inside_the_writable_project(tmp_path: Path) -> None:
+    """The venv is third-party code living in the writable project.
+
+    Without this a model-written command could rewrite an installed package, and
+    the change would outlive the run. Bound read-only after the project, since
+    the last bind wins.
+    """
+    (tmp_path / ".venv").mkdir()
+    argv = Bootstrap(tmp_path).argv()
+    venv = str(tmp_path / ".venv")
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert ["--ro-bind", venv, venv] in pairs
+    assert pairs.index(["--ro-bind", venv, venv]) > pairs.index(["--bind", str(tmp_path), str(tmp_path)])
+
+
+def test_the_api_key_is_not_scrubbed_from_the_process(tmp_path: Path) -> None:
+    """The harness needs the key to reach the model; only `bash` gets it taken away.
+
+    Scrubbing it here would break the product, and the mistake is invisible
+    until a run fails with "no API key" — so it is pinned.
+    """
+    assert SANDBOXED_ENV in Bootstrap(tmp_path).argv()  # the marker is set ...
+    assert not any("MANIVELLE_API_KEY" in part for part in Bootstrap(tmp_path).argv())
+
+
+def test_the_only_part_of_home_mounted_is_the_config(tmp_path: Path) -> None:
+    """The harness reads its own config; nothing else under $HOME is mounted.
+
+    One named file rather than a directory of secrets, and the whole reason any
+    of `$HOME` appears in the argv.
+    """
+    argv = Bootstrap(tmp_path).argv()
+    config = str(Path.home() / CONFIG)
+    if Path(config).is_file():
+        assert ["--ro-bind-try", config, config] in [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert ".ssh" not in " ".join(argv)
+
+
+def test_a_machine_without_bwrap_runs_unsandboxed_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hard failure would be worse than the downgrade; a silent one would be worse still."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    bootstrap = Bootstrap(tmp_path)
+    assert not bootstrap.available()
+    assert bootstrap.downgrade_reason() == "no bubblewrap on PATH"
+
+
+def test_being_off_linux_is_not_a_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing was promised off Linux, so there is nothing to warn about.
+
+    `--sandbox` defaults to on, which on macOS would otherwise print a warning
+    on every run for someone who never asked for a sandbox.
+    """
+    monkeypatch.setattr(sys, "platform", "darwin")
+    bootstrap = Bootstrap(tmp_path)
+    assert not bootstrap.available()
+    assert bootstrap.downgrade_reason() == ""
+
+
+def test_no_downgrade_warning_when_sandboxing_was_not_asked_for(tmp_path: Path) -> None:
+    assert Bootstrap(tmp_path, enabled=False).downgrade_reason() == ""
+
+
+@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
+def test_a_reexeced_process_is_inside_the_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The claim the bootstrap makes, against the kernel.
+
+    `/etc` is writable because bwrap creates it to hold the `ld.so.cache` bind —
+    it is a directory containing that one file, not the host's, so the probe is
+    of the home directory rather than of `/etc`.
+    """
+    monkeypatch.setattr(sys, "argv", ["manivelle"])  # no user args: the tail is ours alone
+    # (the slice below drops the interpreter trio; with no args that is the end)
+    argv = Bootstrap(Path.cwd()).argv()
+    probe = f"echo marker=${SANDBOXED_ENV}; ls -A ~ 2>&1; cat ~/.ssh/id_rsa 2>&1"
+    env = {"PATH": os.environ["PATH"]}
+    result = subprocess.run([*argv[:-3], "/bin/sh", "-c", probe], capture_output=True, text=True, env=env)
+    assert "marker=1" in result.stdout, result.stderr
+    assert "No such file or directory" in result.stdout, result.stdout  # the key is not merely unreadable
+
+
+@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
+def test_the_network_is_open_at_both_levels(tmp_path: Path) -> None:
+    """Neither the harness nor its commands have the network cut off.
+
+    The harness needs it to reach the model, and the commands need it for `git`,
+    `pip`, and the checks the model runs on its own work.
+    """
+    argv = Bootstrap(tmp_path).argv()
+    assert "--unshare-net" not in argv
+
+
+@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
+def test_the_caches_are_writable_for_the_process_too(tmp_path: Path) -> None:
+    """`uv` refuses to run at all with a read-only cache, and the harness shells out to it."""
+    argv = Bootstrap(Path.cwd()).argv()
+    for name in CACHEDIRS:
+        assert str(Path.home() / name) in argv
+
+
+def test_the_install_is_mounted_wherever_it_lives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sandbox must be able to run the code, whatever layout it is in.
+
+    Deriving the directories from `sys.path` is what makes a distro package,
+    `pip --user`, a venv, an editable install, or a `PYTHONPATH` all work; a list
+    of known layouts would miss the next one, and the miss is a
+    `ModuleNotFoundError` at startup. `sys.executable` joins it because the
+    interpreter binary is not on `sys.path`.
+    """
+    monkeypatch.setattr(sys, "path", [str(tmp_path), "/nonexistent-dir", ""])
+    dirs = Bootstrap(tmp_path).code_dirs()
+    assert tmp_path in dirs  # the existing entry
+    assert Path("/nonexistent-dir") not in dirs  # ... and not the ones bwrap would fail on
+    assert all(d.is_absolute() for d in dirs)  # bwrap takes paths, not cwd-relative ones
+    assert Path(sys.executable).resolve().parent in dirs or Path(sys.base_prefix) in dirs
+
+
+def test_the_resolver_is_mounted_so_hostnames_work(tmp_path: Path) -> None:
+    """An allowlist root has no `/etc`, so nothing can resolve a name.
+
+    The failure is "Temporary failure in name resolution" on the first request,
+    which reads like a network problem rather than a missing file.
+    """
+    argv = Bootstrap(tmp_path).argv()
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    for path in ("/etc/resolv.conf", "/etc/hosts"):
+        if Path(path).exists():
+            assert ["--ro-bind-try", path, path] in pairs, path

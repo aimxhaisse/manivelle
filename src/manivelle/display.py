@@ -137,6 +137,16 @@ def stats_parts(agent: Agent) -> tuple[str, str]:
     )
 
 
+def sandbox_note(agent: Agent) -> str:
+    """Whether the process is running under bubblewrap, for the headers to show.
+
+    Worth a word where it is visible: the mode decides what a command can write,
+    and a model that keeps tripping over a read-only path deserves a user who can
+    see why.
+    """
+    return "sandbox" if agent.ctx.sandbox.enabled else ""
+
+
 def stats_text(agent: Agent, plain: bool = False) -> str:
     """One line of run stats, for print mode and the tests. `plain` (the
     default) draws the context window as a percentage rather than a bar."""

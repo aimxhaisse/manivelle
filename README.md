@@ -33,6 +33,36 @@ manivelle --resume      # pick one from a menu
 Context auto-compacts once it reaches `compact_at` of
 `context_window`; set `context_window = 0` to disable.
 
+## Sandbox
+
+On Linux with [bubblewrap](https://github.com/containers/bubblewrap) installed,
+`manivelle` re-execs itself into a sandbox before it does any work, so the whole
+process runs inside it — the agent loop, the tools, and every command the model
+asks for. `--no-sandbox` turns it off; without bubblewrap the process simply
+runs as before, and says so.
+
+The view is an **allowlist**, not a read-only copy of the machine: the
+interpreter and toolchain, the project (writable), and your manivelle config.
+`$HOME` is not mounted, so a secret nobody thought to hide is not merely
+unreadable — it does not exist. `~/.ssh`, `~/.npmrc`, shell history, and the
+rest are absent rather than denied, which is the difference a deny-list cannot
+give: a deny-list fails by omission, and the omissions are silent.
+
+Two details worth knowing:
+
+- Your `.venv` is bound read-only, since it lives inside the writable project —
+  otherwise a command could rewrite an installed package and outlive the run.
+- The bootstrap re-runs `sys.executable -m manivelle.cli`, so an editable
+  install, a venv, or a site-packages install all work the same way.
+
+**The network is available**, to the process and to the commands it runs. The
+sandbox is a filesystem control; cutting the network off would break `git`,
+`pip`, and anything the model runs to check its work.
+
+`Read`, `Write`, and `Edit` run in the harness and can touch any absolute path,
+but that process is inside the allowlist — so "any path" means any path that
+exists.
+
 ## Extending
 
 A plugin is a module with `setup(agent)`: register tools, hook `tool_call`

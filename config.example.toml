@@ -12,3 +12,8 @@ api_key = "sk-..."
 context_window = 400_000
 compact_at = 0.85
 compact_keep = 6
+
+# Shell sandbox: the whole process re-execs into bubblewrap on Linux, with an
+# allowlist filesystem — the toolchain, the project (writable), nothing of $HOME.
+# `false` runs it as-is. The network stays available either way.
+sandbox = true

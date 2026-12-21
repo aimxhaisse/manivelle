@@ -537,10 +537,23 @@ def test_a_repaired_log_survives_an_interrupt(tmp_path: Path) -> None:
 def test_the_working_directory_context_file_joins_the_system_prompt(tmp_path: Path) -> None:
     """An `AGENT.md` in the working directory is read at startup and appended to
     the system prompt under its own heading; without one, the prompt is the
-    default and nothing else. `PI.md` is not a context file any more."""
+    default and nothing else. `PI.md` is not a context file any more.
+
+    `sandbox=False` keeps the sandbox's own section out of the way, so what is
+    being checked here is the context file and not both at once.
+    """
     provider = FakeProvider([[Delta(text="ok")]])
-    assert make_agent(tmp_path, provider).system == DEFAULT_SYSTEM  # no file: the default, unadorned
+    assert make_agent(tmp_path, provider, sandbox=False).system == DEFAULT_SYSTEM
     (tmp_path / "AGENT.md").write_text("always use tabs")
-    assert make_agent(tmp_path, provider).system == f"{DEFAULT_SYSTEM}\n\n# AGENT.md\n\nalways use tabs"
+    assert make_agent(tmp_path, provider, sandbox=False).system == f"{DEFAULT_SYSTEM}\n\n# AGENT.md\n\nalways use tabs"
     (tmp_path / "PI.md").write_text("this should be ignored")
-    assert "this should be ignored" not in make_agent(tmp_path, provider).system
+    assert "this should be ignored" not in make_agent(tmp_path, provider, sandbox=False).system
+
+
+def test_the_sandbox_tells_the_model_where_it_may_write(tmp_path: Path) -> None:
+    """A model that keeps writing to a read-only path needs to know why, so the
+    mount view goes into the system prompt — and stays out of it when off."""
+    provider = FakeProvider([[Delta(text="ok")]])
+    assert "# Sandbox" in make_agent(tmp_path, provider).system
+    assert str(tmp_path) in make_agent(tmp_path, provider).system
+    assert "# Sandbox" not in make_agent(tmp_path, provider, sandbox=False).system

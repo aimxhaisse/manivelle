@@ -11,9 +11,10 @@ of the call it asks for (`Intent`: `what` and `where`). `Tool.execute` takes it
 out of the arguments, reads the argument it names into `value`, and shows it in
 place of the raw trace — so a session can be read without replaying its output.
 
-Contents: `ToolContext` (the cwd and path resolution a tool gets besides its
-arguments), the `Tool` base class (spec generation, validation, `run`), and
-the built-ins a coding agent needs (`Bash`, `Read`, `Write`, `Edit`, collected in
+Contents: `ToolContext` (the cwd, the sandbox policy, and path resolution a tool
+gets besides its arguments), the `Tool` base class (spec generation, validation,
+`run`), and the built-ins a coding agent needs (`Bash` — which runs under
+`sandbox.Sandbox` where the OS allows it — `Read`, `Write`, `Edit`, collected in
 `DEFAULT_TOOLS`). Tool output is capped at `MAX_OUTPUT` characters before it goes
 back to the model.
 """
@@ -32,6 +33,7 @@ from typing import Annotated, Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, BeforeValidator, Field, WithJsonSchema
 
+from .sandbox import Sandbox
 from .types import Intent, ToolCall
 
 MAX_OUTPUT = 50_000  # characters of tool output fed back to the model
@@ -59,10 +61,16 @@ ArgsT = TypeVar("ArgsT", bound=BaseModel)
 
 
 class ToolContext:
-    """What a tool gets besides its arguments."""
+    """What a tool gets besides its arguments.
 
-    def __init__(self, cwd: Path) -> None:
+    `sandbox` is the policy `Bash` runs its command under (`Sandbox`, from
+    `sandbox.py`); the other tools ignore it, and `resolve` stays plain path math
+    — what a relative path means is a separate question from what exists.
+    """
+
+    def __init__(self, cwd: Path, sandbox: Sandbox | None = None) -> None:
         self.cwd = cwd
+        self.sandbox = sandbox or Sandbox(cwd)
 
     def resolve(self, path: str) -> Path:
         candidate = Path(path).expanduser()
@@ -200,15 +208,16 @@ class Bash(Tool[BashArgs]):
     intent = Intent(what="run a shell command", where="args.command")
 
     async def run(self, args: BashArgs, ctx: ToolContext) -> str:
+        argv = ctx.sandbox.argv(args.command)
         try:
-            process = await asyncio.create_subprocess_shell(
-                args.command,
+            process = await asyncio.create_subprocess_exec(
+                *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=ctx.cwd,
                 start_new_session=True,  # its own process group, so the timeout can kill it all
             )
-        except OSError as exc:
+        except OSError as exc:  # a missing interpreter, or bwrap refusing the namespace
             return f"Error: {exc}"
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=args.timeout)
