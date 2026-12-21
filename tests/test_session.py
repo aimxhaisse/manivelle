@@ -4,6 +4,7 @@ that browse what is stored on disk."""
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -197,3 +198,16 @@ def test_finding_a_session_by_id_prefix(tmp_path: Path) -> None:
     assert find_session(tmp_path, session.id[:6]).id == session.id
     assert find_session(tmp_path, session.path).id == session.id
     assert find_session(tmp_path, "zzz") is None
+
+
+def test_prompts_are_the_conversation_asked() -> None:
+    """The log is the history: what a session was asked, in order, empties left out."""
+    with tempfile.TemporaryDirectory() as tmp:
+        session = Session.create(Path(tmp))
+        session.append({"role": "user", "content": "  first  "})
+        session.append({"role": "assistant", "content": "done"})
+        session.append({"role": "user", "content": ""})
+        session.append({"role": "user", "content": "second"})
+        session.append({"role": "summary", "content": "earlier…"})
+        assert session.prompts() == ["first", "second"]
+        assert Session.open(session.path).prompts() == ["first", "second"]  # ... and back from disk

@@ -213,6 +213,21 @@ class Session:
                 return str(message["content"])
         return ""
 
+    def prompts(self) -> list[str]:
+        """What was asked of this session, in order, most recent last.
+
+        Read from the log rather than kept beside it, so it needs no second
+        store and survives any restore — a resumed session recalls its own
+        prompts, and the same list is what the line REPL's history is seeded
+        from. Empty prompts are dropped, and a repeat of the one before it
+        kept: asked twice on purpose, it should be recalled twice.
+        """
+        return [
+            text
+            for message in (entry.message for entry in self.entries)
+            if message.get("role") == "user" and (text := str(message.get("content") or "").strip())
+        ]
+
     def title(self, width: int = PREVIEW_CHARS) -> str:
         """A one-line description for lists: the last thing the user asked."""
         return one_line(self.last_user_message(), width) or "(empty)"

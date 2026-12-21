@@ -22,9 +22,10 @@ What a block *says* is not decided here: the stats line, a tool call's account,
 and how much of an output to draw all come from `display`, which the line mode
 imports too. This module is where they are drawn.
 
-Contents: `PromptHistory`, the widgets (`Transcript`, `Assistant`, `Block`,
-`PromptArea`), `ManivelleApp`, and `SessionPicker` (the menu `--resume`
-without an id opens).
+Contents: the widgets (`Transcript`, `Assistant`, `Block`, `PromptArea`),
+`ManivelleApp`, and `SessionPicker` (the menu `--resume` without an id opens).
+Prompt history is `display.PromptHistory`, seeded from the session, and the
+prompt box walks it with the arrow keys.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from textual.worker import Worker
 
 from .agent import Agent
 from .display import (
+    PromptHistory,
     Spinner,
     ctx_meter,
     details_of,
@@ -74,51 +76,7 @@ MAX_DETAIL_ROWS = 6  # an argument block shows this many before the rest is fold
 STEPS = {"folded": "partial", "partial": "open", "open": "folded"}  # the shapes a block cycles through
 SPINNER_FRAME_SECONDS = 0.15
 
-HINT = "enter send · tab read the transcript · ctrl+j newline · ctrl+p/ctrl+n history · ctrl+c ctrl+d"
-
-
-class PromptHistory:
-    """Submitted prompts, most recent last.
-
-    `index` counts from the end: -1 is the live draft (nothing recalled).
-    `draft` remembers what was typed when navigation began, so walking back
-    down restores it.
-    """
-
-    def __init__(self) -> None:
-        self.entries: list[str] = []
-        self.index = -1
-        self.draft = ""
-
-    def add(self, text: str) -> None:
-        """Record a prompt (ignores empties and immediate repeats)."""
-        if text and (not self.entries or self.entries[-1] != text):
-            self.entries.append(text)
-            self.index = -1
-
-    def prev(self, draft: str = "") -> str | None:
-        """Step one back in history; returns the entry (None = nothing to recall)."""
-        if self.index == -1:
-            if not self.entries:
-                return None
-            self.draft = draft
-            self.index = len(self.entries) - 1
-        elif self.index > 0:
-            self.index -= 1
-        else:
-            return self.entries[self.index]
-        return self.entries[self.index]
-
-    def next(self) -> str | None:
-        """Step one forward; returns the entry, or the saved draft when back
-        on the live buffer."""
-        if self.index == -1:
-            return None
-        self.index += 1
-        if self.index == len(self.entries):
-            self.index = -1
-            return self.draft
-        return self.entries[self.index]
+HINT = "enter send · tab read the transcript · ctrl+j newline · up/down prompt history · ctrl+c ctrl+d"
 
 
 class Transcript(VerticalScroll):
@@ -391,8 +349,15 @@ class Block(Static):
 
 
 class PromptArea(TextArea):
-    """The prompt box: enter sends, ctrl+j inserts a newline, ctrl+p/ctrl+n
-    recall history, tab hands the focus to the transcript.
+    """The prompt box: enter sends, ctrl+j inserts a newline, up/down (and
+    ctrl+p/ctrl+n) recall history, tab hands the focus to the transcript.
+
+    The arrow keys are bound here rather than left to `TextArea` alone, because
+    up at the first row of a prompt has nowhere left to go in the box — which is
+    exactly when it means "the previous prompt". Same for down at the last row.
+    Inside a multiline prompt the arrows still move the cursor (the box is a
+    plain editor until an edge is reached); the transcript keeps its own arrows
+    while the focus is on a block, so the two never compete.
 
     Everything else is stock `TextArea` — already emacs friendly
     (ctrl+a/ctrl+e line ends, ctrl+k/ctrl+w/ctrl+u kill, ctrl+z undo) — and the
@@ -401,6 +366,8 @@ class PromptArea(TextArea):
 
     BINDINGS = [
         Binding("ctrl+j", "insert_newline", "insert newline"),
+        Binding("up", "history_prev_or_up", "previous prompt", priority=True),
+        Binding("down", "history_next_or_down", "next prompt", priority=True),
         Binding("ctrl+p", "history_prev", "previous prompt"),
         Binding("ctrl+n", "history_next", "next prompt"),
     ]
@@ -421,6 +388,39 @@ class PromptArea(TextArea):
 
     def action_history_next(self) -> None:
         self.app.action_history_next()
+
+    def _visual_cursor(self) -> tuple[int, int]:
+        """The cursor as a wrapped row/column pair, which is what the box shows
+        and what the edges below are about (`cursor_location` counts document
+        lines, so a soft-wrapped line would read as one everywhere)."""
+        return self.wrapped_document.location_to_offset(self.cursor_location)
+
+    def _at_top(self) -> bool:
+        """Whether `up` would move the cursor nowhere: the only visual row, or
+        the first row at its start."""
+        row, column = self._visual_cursor()
+        return self.wrapped_document.height <= 1 or (row == 0 and column == 0)
+
+    def _at_bottom(self) -> bool:
+        """Whether `down` would move the cursor nowhere: the only visual row, or
+        the last row at its end."""
+        row, column = self._visual_cursor()
+        last = max(1, self.wrapped_document.height) - 1
+        return last <= 0 or (row >= last and column >= len(self.get_line(self.cursor_location[0])))
+
+    def action_history_prev_or_up(self) -> None:
+        """`up`: the previous prompt at the first row, an ordinary cursor up inside."""
+        if self._at_top():
+            self.app.action_history_prev()
+        else:
+            self.action_cursor_up()
+
+    def action_history_next_or_down(self) -> None:
+        """`down`: the next prompt at the last row, an ordinary cursor down inside."""
+        if self._at_bottom():
+            self.app.action_history_next()
+        else:
+            self.action_cursor_down()
 
     def _fit(self) -> None:
         """Size the box to its content: one row to start, up to MAX_PROMPT_ROWS.
@@ -502,6 +502,7 @@ class ManivelleApp(App[None]):
         yield Static(HINT, id="hint")
 
     async def on_mount(self) -> None:
+        self.history.seed(self.agent.prompts())  # a restored session recalls its own prompts
         await self._replay()  # a continued session opens with its own history
         if not self._transcript().children:
             self._motd = await self._add(Motd())  # an empty session opens with the logo
@@ -547,6 +548,7 @@ class ManivelleApp(App[None]):
 
     async def _replay(self) -> None:
         """Rebuild the transcript from the session's log (resume/continue)."""
+        self.history.seed(self.agent.prompts())  # the transcript and the history move together
         self._transcript().remove_children()
         self._motd = None  # a stored conversation has its own opening; the logo belongs to an empty one
         await self._close()
@@ -675,6 +677,8 @@ class ManivelleApp(App[None]):
             return
         self.history.add(text)
         area.text = ""
+        self.history.index = -1  # a fresh prompt: recalling starts from the newest
+        self.history.draft = ""
         await self._add_user(text)
         if text.partition(" ")[0] == "/resume":
             await self._resume(text)
@@ -736,7 +740,7 @@ class ManivelleApp(App[None]):
 
     def action_history_next(self) -> None:
         area = self.query_one("#prompt", PromptArea)
-        if (entry := self.history.next()) is not None:
+        if (entry := self.history.next(area.text)) is not None:
             self._recall(area, entry)
 
     def _recall(self, area: PromptArea, entry: str) -> None:

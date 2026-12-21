@@ -16,7 +16,8 @@ Contents: `Spinner` (the braille spinner on stderr, for the modes that have no
 header to animate), the run stats (`stats_text`, `stats_parts`, `ctx_meter`),
 the transcript's tool-call text (`format_call`, `account_of`, `details_of`,
 `result_lines`, `is_error_result`), `print_sessions` for `--list`,
-`resume_latest` for the `/resume` default, `run_command` for `/commands`, and
+`resume_latest` for the `/resume` default, `PromptHistory` (the recall buffer
+both REPLs share, seeded from the session), `run_command` for `/commands`, and
 the `HELP` text both modes show.
 """
 
@@ -157,6 +158,66 @@ def stats_text(agent: Agent, plain: bool = False) -> str:
     else:
         meter = ctx_meter(agent).plain
     return f"{before}{meter}  {after}"
+
+
+class PromptHistory:
+    """Submitted prompts, most recent last — the buffer the arrow keys walk.
+
+    Seeded from the session's own log (`Agent.prompts`), so history is a property
+    of the conversation rather than of the process: `--continue`, `/resume`, or a
+    plain relaunch recalls what was asked before, not only what this run typed.
+    The TUI keeps one per app; the line REPL's is readline's own, seeded the same way.
+
+    `index` counts from the end: -1 is the live draft (nothing recalled).
+    `draft` remembers what was typed when navigation began, so walking back
+    down restores it.
+    """
+
+    def __init__(self, entries: list[str] | None = None) -> None:
+        self.entries: list[str] = list(entries or [])
+        self.index = -1
+        self.draft = ""
+
+    def seed(self, entries: list[str]) -> None:
+        """Load the log's prompts (a session was adopted: this run's buffer is not its own)."""
+        self.entries = list(entries)
+        self.index = -1
+        self.draft = ""
+
+    def add(self, text: str) -> None:
+        """Record a prompt (ignores empties and immediate repeats)."""
+        if text and (not self.entries or self.entries[-1] != text):
+            self.entries.append(text)
+            self.index = -1
+
+    def prev(self, draft: str = "") -> str | None:
+        """Step one back in history; returns the entry, or None when there is
+        nothing to recall (an empty history, or the oldest entry already up).
+
+        `draft` is what is in the box when the walk begins, remembered so the
+        last `next` puts it back.
+        """
+        if not self.entries:
+            return None
+        if self.index == -1:
+            self.draft = draft
+            self.index = len(self.entries) - 1
+        elif self.index > 0:
+            self.index -= 1
+        return self.entries[self.index]
+
+    def next(self, current: str = "") -> str | None:
+        """Step one forward; returns the entry, or the live prompt when the walk
+        runs out. `current` is the box as it stands, so pressing `down` on a
+        fresh prompt (nothing recalled yet) hands back what was there to edit.
+        """
+        if self.index == -1:
+            return current
+        self.index += 1
+        if self.index == len(self.entries):
+            self.index = -1
+            return self.draft
+        return self.entries[self.index]
 
 
 def print_sessions(directory: Path) -> None:

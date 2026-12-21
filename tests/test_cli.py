@@ -4,6 +4,7 @@ there is no transcript widget, and how a run picks up its session."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import re
@@ -109,7 +110,7 @@ def test_resume_in_the_line_repl_shows_the_conversation(capsys: pytest.CaptureFi
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         stored = _stored_session(directory)
-        agent = _agent(directory)  # looks in <cwd>/.manivelle/sessions, like the CLI
+        agent = _agent(directory, [[Delta(text="sure\n")]])  # looks in <cwd>/.manivelle/sessions
         stdin = io.StringIO(f"/resume {stored.id[:6]}\n/exit\n")
         with redirect_stdout(io.StringIO()) as captured, _stdin(stdin):
             asyncio.run(cli.line_repl(agent))
@@ -131,6 +132,46 @@ def test_an_unknown_resume_id_is_reported(capsys: pytest.CaptureFixture[str]) ->
         ):
             asyncio.run(cli.line_repl(agent))
         assert "no session matching" in _plain(errors.getvalue())  # notices go to stderr
+
+
+def test_the_line_repl_recalls_the_sessions_prompts(capsys: pytest.CaptureFixture[str]) -> None:
+    """Line mode's up/down is readline's, seeded from the session: arrowing back
+    on a restored run reaches what that conversation was asked."""
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        stored = _stored_session(directory)
+        agent = _agent(directory, [[Delta(text="sure\n")]])  # looks in <cwd>/.manivelle/sessions
+        stdin = io.StringIO(f"/resume {stored.id[:6]}\nnew question\n/exit\n")
+        with redirect_stdout(io.StringIO()), _stdin(stdin), _readline_history() as history:
+            asyncio.run(cli.line_repl(agent))
+        assert history.entries == ["the old question", "new question"]  # the log, then what was asked
+
+
+@contextlib.contextmanager
+def _readline_history() -> Any:
+    """Readline's own recall buffer, faked: the real one is process-wide, and
+    arrowing through it is the terminal's business, not the test's."""
+    import readline
+
+    class FakeHistory:
+        def __init__(self) -> None:
+            self.entries: list[str] = []
+
+        def add_history(self, line: str) -> None:
+            self.entries.append(line)
+
+        def clear_history(self) -> None:
+            self.entries = []
+
+    fake = FakeHistory()
+    originals = {name: getattr(readline, name) for name in ("add_history", "clear_history")}
+    for name in originals:
+        setattr(readline, name, getattr(fake, name))
+    try:
+        yield fake
+    finally:
+        for name, original in originals.items():
+            setattr(readline, name, original)
 
 
 def test_the_line_repl_shows_the_call_and_not_its_output(capsys: pytest.CaptureFixture[str]) -> None:

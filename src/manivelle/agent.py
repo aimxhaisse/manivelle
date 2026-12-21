@@ -195,6 +195,16 @@ class Agent:
         self.adopt_session(session, restore_stats=False)
         return session
 
+    def prompts(self) -> list[str]:
+        """The prompts of the session in hand, most recent last.
+
+        The log is the history: what a restored session was asked is what a
+        resumed run can recall (see `PromptHistory`, which both the TUI and the
+        line REPL seed from this, so arrowing back reaches the whole
+        conversation and not just what this process typed).
+        """
+        return self.session.prompts()
+
     def resume(self, needle: str) -> Session:
         """Switch to a stored session by id prefix (or path); repair its tail.
 

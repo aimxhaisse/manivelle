@@ -231,15 +231,21 @@ def print_session_log(agent: Agent) -> None:
     print()
 
 
-def resume_session(agent: Agent, needle: str) -> None:
-    """Switch to a stored session from the line REPL and show what came with it."""
+def resume_session(agent: Agent, needle: str) -> Session | None:
+    """Switch to a stored session from the line REPL and show what came with it.
+
+    Returns the session it switched to, or None when there was none to switch to
+    (an unknown id) — the caller's cue to take the new conversation's prompts as
+    its history.
+    """
     try:
         session = agent.resume(needle) if needle else resume_latest(agent)
     except (SessionError, OSError) as exc:
         print(f"{RED}error: {exc}{RESET}", file=sys.stderr)
-        return
+        return None
     print_session_log(agent)  # the conversation first, the notice below it (as in the TUI)
     print(f"{DIM}resumed {session.id[:12]}: {session.title()} ({len(session.entries)} entries){RESET}")
+    return session
 
 
 async def line_repl(agent: Agent) -> None:
@@ -254,6 +260,14 @@ async def line_repl(agent: Agent) -> None:
         print_session_log(agent)  # a restored session shows what it already holds
     print(f"{DIM}{HELP}{RESET}")
     import readline  # noqa: F401  # native arrow-key prompt history in input()
+
+    def remember(text: str) -> None:
+        """Add a prompt to the recall buffer (readline's own, so up/down work in `input`)."""
+        readline.add_history(text)
+
+    def forget() -> None:
+        """Empty the recall buffer (a fresh or resumed session has its own)."""
+        readline.clear_history()
 
     async def emit(line: str) -> None:
         print(line)
@@ -271,11 +285,20 @@ async def line_repl(agent: Agent) -> None:
             if command in ("/exit", "/quit"):
                 return
             if command == "/resume":  # the one command that shows a conversation
-                resume_session(agent, text.partition(" ")[2].strip())
+                if resume_session(agent, text.partition(" ")[2].strip()) is not None:
+                    forget()  # another conversation: its prompts, not this one's
+                    for prompt in agent.prompts():
+                        remember(prompt)
+                continue
+            if command == "/new":  # a fresh conversation: the old prompts go with it
+                if not await run_command(agent, emit, text):
+                    return
+                forget()
                 continue
             if not await run_command(agent, emit, text):
                 return
             continue
+        remember(text)
         print()  # blank line after the instruction
         spinner = Spinner()
         await spinner.start()

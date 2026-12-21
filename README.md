@@ -22,7 +22,12 @@ prompt.
 
 ## Sessions
 
-Conversations are stored under `.manivelle/sessions/` and can be picked up:
+Conversations are stored under `.manivelle/sessions/` **in the directory
+manivelle runs from** (`Path.cwd()`), so sessions are per-project: the same
+command in another directory sees another set, and `--list`/`--continue`/
+`--resume` never reach across projects. Sessions are also what prompt history
+is — the TUI's up/down (and the line REPL's) recall what that conversation was
+asked, restored sessions included:
 
 ```bash
 manivelle --list        # stored sessions, newest first

@@ -305,16 +305,75 @@ async def test_history_up_down_in_the_app() -> None:
             assert area.text == ""
 
 
+async def test_the_arrow_keys_recall_history() -> None:
+    """Up at the prompt walks history, down walks back to the draft."""
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _agent(Path(tmp), [[Delta(text="ok\n")], [Delta(text="ok\n")], [Delta(text="ok\n")]])
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            area = app.query_one("#prompt", PromptArea)
+            for prompt in ("first", "second"):
+                area.insert(prompt)
+                await pilot.press("enter")
+                await app._turn.wait()
+                await pilot.pause()
+            await pilot.press("up")
+            assert area.text == "second"
+            await pilot.press("up")
+            assert area.text == "first"
+            await pilot.press("up")  # the oldest: no-op, not a blank
+            assert area.text == "first"
+            await pilot.press("down")
+            assert area.text == "second"
+            await pilot.press("down")
+            assert area.text == ""  # back on the live draft
+
+
+async def test_the_arrows_move_the_cursor_until_the_prompt_runs_out_of_rows() -> None:
+    """Inside a multiline prompt up/down is the editor's job; at its first row up
+    recalls history instead (there is nowhere else for it to go)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), []))
+        async with app.run_test(size=(80, 24)) as pilot:
+            area = app.query_one("#prompt", PromptArea)
+            app.history.seed(["one"])  # history without a turn: the keys are what is under test
+            area.text = "two\nthree"  # a multiline prompt, cursor at the end of it
+            area.cursor_location = (1, 5)
+            await pilot.pause()
+            await pilot.press("up")  # still inside: the cursor moves, no recall
+            await pilot.pause()
+            assert area.text == "two\nthree" and area.cursor_location == (0, 3)
+            await pilot.press("home", "up")  # the first row, at its start: history, not the cursor
+            await pilot.pause()
+            assert area.text == "one"
+
+
+async def test_a_restored_session_recalls_its_prompts() -> None:
+    """History is the session's, not the process's: arrowing back on a resumed
+    run reaches what that conversation was asked."""
+    with tempfile.TemporaryDirectory() as tmp:
+        original = _restored_agent(Path(tmp))
+        agent = _agent(Path(tmp), [[Delta(text="continued\n")]])
+        agent.adopt_session(Session.open(original.session.path))
+        app = ManivelleApp(agent)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            area = app.query_one("#prompt", PromptArea)
+            await pilot.press("up")
+            assert area.text == "do the thing"
+
+
 def test_history_prev_and_next_cycle() -> None:
     h = PromptHistory()
     h.add("first")
     h.add("second")
+    assert h.next("live") == "live"  # nothing recalled yet: the box stands as it was
     assert h.prev("draft") == "second"
     assert h.prev() == "first"
     assert h.prev() == "first"  # no-op at the oldest entry
     assert h.next() == "second"
     assert h.next() == "draft"  # back on the live draft: restored verbatim
-    assert h.next() is None  # no-op on the draft
+    assert h.next("draft") == "draft"  # and a further down changes nothing
 
 
 async def test_history_ignores_empty_and_repeats() -> None:
