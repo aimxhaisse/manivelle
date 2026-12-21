@@ -5,8 +5,8 @@ scrolls, wraps, and is read like the rest of it — but it is drawn rather than
 logged: nothing here belongs to the conversation, so nothing here goes into the
 session document or back to the model.
 
-The logo is the name in a compact face (`CALVIN`, three rows of figlet's
-`calvin_s`), and the animation is a light rolling through it: a band of `TAIL`
+The logo is the name in a compact pixel face (`BLOCKS`, four rows of figlet's
+`smblock`), and the animation is a light rolling through it: a band of `TAIL`
 columns lit, its leading edge at `step`, so each letter brightens as it arrives
 and dims behind it. A frame is a function of its step alone (`wave`), so the
 animation needs no state — `Motd` counts steps and draws, and stops counting
@@ -42,12 +42,16 @@ def _fade(t: float) -> str:
 
 RAMP = tuple(_fade(index / (TAIL - 1)) for index in range(TAIL))  # head → tail, one colour a column
 
-CALVIN = (  # the name in figlet's `calvin_s`: three rows, and every one of them readable
-    "┌┬┐┌─┐┌┐┌┬┬  ┬┌─┐┬  ┬  ┌─┐",
-    "│││├─┤││││└┐┌┘├┤ │  │  ├┤ ",
-    "┴ ┴┴ ┴┘└┘┴ └┘ └─┘┴─┘┴─┘└─┘",
+BLOCKS = tuple(  # the name in figlet's `smblock`: four rows of compact pixel art
+    row.ljust(24)
+    for row in (
+        "          ▗      ▜▜",
+        "▛▚▀▖▝▀▖▛▀▖▄▌ ▌▞▀▖▐▐ ▞▀▖",
+        "▌▐ ▌▞▀▌▌ ▌▐▐▐ ▛▀ ▐▐ ▛▀",
+        "▘▝ ▘▝▀▘▘ ▘▀▘▘ ▝▀▘ ▘▘▝▀▘",
+    )
 )
-WIDTH = max(len(row) for row in CALVIN)  # the columns the light walks
+WIDTH = max(len(row) for row in BLOCKS)  # the columns the light walks
 SPAN = WIDTH + TAIL  # one crossing: across the name, and the blank after it before it comes back
 
 
@@ -87,7 +91,7 @@ def wave(step: int) -> Frame:
     columns = tuple(
         RAMP[behind] if (behind := (column - step) % SPAN) < TAIL else None for column in range(WIDTH)
     )
-    return Frame(step=step % SPAN, art=CALVIN, styles=columns)
+    return Frame(step=step % SPAN, art=BLOCKS, styles=columns)
 
 
 class Motd(Static):

@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from manivelle.agent import Agent
-from manivelle.motd import CALVIN, SPAN, TAIL, WIDTH, wave
+from manivelle.motd import BLOCKS, SPAN, TAIL, WIDTH, wave
 from manivelle.session import Session, list_sessions
 from manivelle.tools import IntentArg, Tool, ToolContext
 from manivelle.tui import (
@@ -790,7 +790,7 @@ async def test_an_empty_session_opens_with_the_motd() -> None:
             motd = app.query_one(".motd")
             assert motd is list(app.query(".block"))[0]  # the first block in the transcript
             drawn = _block_text(motd)
-            assert all(row in drawn for row in CALVIN)  # the logo, every row of the art
+            assert all(row in drawn for row in BLOCKS)  # the logo, every row of the art
             assert "/help" in drawn  # ... and where to start from
 
 
@@ -832,8 +832,8 @@ def test_the_light_walks_the_name_and_back() -> None:
     `TAIL` columns wide, its bright head one column further along each step — and
     wrapping, so the greeting breathes rather than blinks."""
     drawn = [wave(step) for step in range(SPAN)]
-    assert all(frame.art == CALVIN for frame in drawn)  # the name is always there to read
-    assert all(len(row) == WIDTH for row in CALVIN)  # ... and every row as wide as the walk
+    assert all(frame.art == BLOCKS for frame in drawn)  # the name is always there to read
+    assert all(len(row) == WIDTH for row in BLOCKS)  # ... and every row as wide as the walk
     lit = [tuple(i for i, style in enumerate(frame.styles) if style) for frame in drawn]
     assert all(0 <= column < WIDTH for cells in lit for column in cells)  # only columns of the name light up
     assert all(len(cells) <= TAIL for cells in lit)  # ... and never more of them than the band
