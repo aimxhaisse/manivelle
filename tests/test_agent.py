@@ -534,18 +534,25 @@ def test_a_repaired_log_survives_an_interrupt(tmp_path: Path) -> None:
     assert agent.session.entries[-1].message["tool_call_id"] == "c1"
 
 
-def test_the_working_directory_context_file_joins_the_system_prompt(tmp_path: Path) -> None:
-    """An `AGENT.md` in the working directory is read at startup and appended to
-    the system prompt under its own heading; without one, the prompt is the
-    default and nothing else. `PI.md` is not a context file any more.
+def test_the_working_directory_context_files_join_the_system_prompt(tmp_path: Path) -> None:
+    """`AGENT.md` and `AGENTS.md` in the working directory are read at startup
+    and appended to the system prompt under their own headings. Without either,
+    the prompt is the default. `PI.md` is not a context file any more.
 
     `sandbox=False` keeps the sandbox's own section out of the way, so what is
-    being checked here is the context file and not both at once.
+    being checked here is the context files and not both at once.
     """
     provider = FakeProvider([[Delta(text="ok")]])
     assert make_agent(tmp_path, provider, sandbox=False).system == DEFAULT_SYSTEM
+    (tmp_path / "AGENTS.md").write_text("follow project conventions")
+    assert make_agent(tmp_path, provider, sandbox=False).system == (
+        f"{DEFAULT_SYSTEM}\n\n# AGENTS.md\n\nfollow project conventions"
+    )
     (tmp_path / "AGENT.md").write_text("always use tabs")
-    assert make_agent(tmp_path, provider, sandbox=False).system == f"{DEFAULT_SYSTEM}\n\n# AGENT.md\n\nalways use tabs"
+    assert make_agent(tmp_path, provider, sandbox=False).system == (
+        f"{DEFAULT_SYSTEM}\n\n# AGENT.md\n\nalways use tabs"
+        "\n\n# AGENTS.md\n\nfollow project conventions"
+    )
     (tmp_path / "PI.md").write_text("this should be ignored")
     assert "this should be ignored" not in make_agent(tmp_path, provider, sandbox=False).system
 

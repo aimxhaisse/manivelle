@@ -25,12 +25,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .tools import one_line
 from .types import new_id
 
 SCHEMA_VERSION = 2
 SUFFIX = ".json"  # session documents; older sessions live on as ".jsonl" logs
 INTERRUPTED = "Interrupted by user."
-PREVIEW_CHARS = 80
 
 
 class SessionError(RuntimeError):
@@ -228,18 +228,12 @@ class Session:
             if message.get("role") == "user" and (text := str(message.get("content") or "").strip())
         ]
 
-    def title(self, width: int = PREVIEW_CHARS) -> str:
+    def title(self, width: int = 80) -> str:
         """A one-line description for lists: the last thing the user asked."""
         return one_line(self.last_user_message(), width) or "(empty)"
 
     def __str__(self) -> str:
         return f"Session({self.path.name}, {len(self.entries)} entries)"
-
-
-def one_line(text: str, width: int = PREVIEW_CHARS) -> str:
-    """`text` folded onto one line, cut to `width` display columns (an ellipsis if cut)."""
-    flat = " ".join(text.split())
-    return flat[: width - 1] + "…" if len(flat) > width else flat
 
 
 def provider_message(message: dict[str, Any]) -> dict[str, Any]:

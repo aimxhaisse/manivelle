@@ -809,7 +809,6 @@ async def test_the_motd_animates_until_the_talk_starts() -> None:
             await _send(app, pilot, "hi")
             settled = motd._step
             assert not list(motd._timers)  # settled: the wave stopped
-            assert app._motd is None  # ... and the app has let it go
             await pilot.pause(0.5)
             assert motd._step == settled  # the logo stands where it was
 

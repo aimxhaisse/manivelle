@@ -493,7 +493,6 @@ class ManivelleApp(App[None]):
         self._turn: Worker | None = None
         self._spinner: Timer | None = None
         self._frame = 0
-        self._motd: Motd | None = None  # the greeting, while the session is still empty
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header")
@@ -505,7 +504,7 @@ class ManivelleApp(App[None]):
         self.history.seed(self.agent.prompts())  # a restored session recalls its own prompts
         await self._replay()  # a continued session opens with its own history
         if not self._transcript().children:
-            self._motd = await self._add(Motd())  # an empty session opens with the logo
+            await self._add(Motd())  # an empty session opens with the logo
         self._refresh_header()
         self.query_one("#prompt", PromptArea).focus()
 
@@ -550,7 +549,6 @@ class ManivelleApp(App[None]):
         """Rebuild the transcript from the session's log (resume/continue)."""
         self.history.seed(self.agent.prompts())  # the transcript and the history move together
         self._transcript().remove_children()
-        self._motd = None  # a stored conversation has its own opening; the logo belongs to an empty one
         await self._close()
         self._tools.clear()
         for entry in self.agent.session.entries:
@@ -577,9 +575,8 @@ class ManivelleApp(App[None]):
 
     async def _add_user(self, text: str) -> None:
         await self._close()
-        if self._motd is not None:
-            self._motd.settle()  # the conversation has started: the logo stops waving
-            self._motd = None
+        for motd in self.query(".motd"):
+            motd.settle()  # the conversation has started: the logo stops waving
         await self._add(Block("user", text))
 
     async def _add_tool_call(self, call: ToolCall) -> Block:

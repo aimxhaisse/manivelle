@@ -17,8 +17,8 @@ manivelle -m llama3.1 --base-url http://localhost:11434/v1
 Works with any OpenAI-compatible endpoint. Config lives in
 `~/.config/manivelle/config.toml` (see `config.example.toml`); precedence:
 CLI flags > env vars (`MANIVELLE_API_KEY`/`_MODEL`/`_BASE_URL`) > config >
-defaults. An `AGENT.md` in the working directory is appended to the system
-prompt.
+defaults. An `AGENT.md` or `AGENTS.md` in the working directory is appended to
+the system prompt.
 
 ## Sessions
 
@@ -52,13 +52,6 @@ interpreter and toolchain, the project (writable), and your manivelle config.
 unreadable — it does not exist. `~/.ssh`, `~/.npmrc`, shell history, and the
 rest are absent rather than denied, which is the difference a deny-list cannot
 give: a deny-list fails by omission, and the omissions are silent.
-
-Two details worth knowing:
-
-- Your `.venv` is bound read-only, since it lives inside the writable project —
-  otherwise a command could rewrite an installed package and outlive the run.
-- The bootstrap re-runs `sys.executable -m manivelle.cli`, so an editable
-  install, a venv, or a site-packages install all work the same way.
 
 **The network is available**, to the process and to the commands it runs. The
 sandbox is a filesystem control; cutting the network off would break `git`,

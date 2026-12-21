@@ -10,8 +10,8 @@ Contents: `Agent` (the loop above, plus tool registration and the two plugin
 hooks — `tool_call`, which may veto or replace a call, and `tool_result`),
 `Stats` (token accounting — it mirrors itself into the session so a resumed run
 reports its history), the context-window compaction that summarizes old history
-in place, and `DEFAULT_SYSTEM`, extended at startup with any `AGENT.md` found in
-the working directory.
+in place, and `DEFAULT_SYSTEM`, extended at startup with any `AGENT.md` or
+`AGENTS.md` found in the working directory.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ Work directly: use tools to inspect and change files, run commands, and
 verify your work. Prefer small, surgical edits. When done, summarize briefly.
 """
 
-ContextFileNames = ("AGENT.md",)
+ContextFileNames = ("AGENT.md", "AGENTS.md")
 
 # Plugin hook signatures. Handlers are async callables.
 ToolCallHook = Callable[[ToolCall], Awaitable[str | None]]  # str short-circuits the call
