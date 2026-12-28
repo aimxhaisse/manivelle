@@ -183,7 +183,35 @@ def test_the_install_is_mounted_wherever_it_lives(tmp_path: Path, monkeypatch: p
     assert tmp_path in dirs  # the existing entry
     assert Path("/nonexistent-dir") not in dirs  # ... and not the ones bwrap would fail on
     assert all(d.is_absolute() for d in dirs)  # bwrap takes paths, not cwd-relative ones
-    assert Path(sys.executable).resolve().parent in dirs or Path(sys.base_prefix) in dirs
+    assert Path(sys.executable).parent.resolve() in dirs
+    assert Path(sys.prefix).resolve() in dirs
+
+
+def test_an_external_uv_venv_is_mounted_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UV venv outside the project must survive the re-exec from another cwd.
+
+    Mounting only `site-packages` is not enough: the interpreter also needs its
+    `bin` directory and the venv root's `pyvenv.cfg` to start with the same
+    environment it had before the sandbox.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    venv = tmp_path / "uv-venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    site_packages = venv / "lib" / "python3.12" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setattr(sys, "executable", str(venv / "bin" / "python"))
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(sys, "path", [str(site_packages)])
+
+    argv = Bootstrap(project).argv()
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert ["--ro-bind", str(venv), str(venv)] in pairs
+    assert ["--ro-bind", str(venv / "bin"), str(venv / "bin")] in pairs
 
 
 def test_the_resolver_is_mounted_so_hostnames_work(tmp_path: Path) -> None:

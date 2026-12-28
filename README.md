@@ -32,7 +32,9 @@ CLI flags take precedence over environment variables, then the config file.
 
 On Linux with `bwrap`, manivelle re-execs itself into one allowlisted filesystem at
 startup. Bash commands inherit that view directly; they do not create a nested
-sandbox for each command. The project is writable, `/tmp` is a persistent bind so
-files survive between commands and runs, and `$HOME` is not mounted as a whole.
-API keys are removed from Bash subprocess environments. The network remains
-available. Use `--no-sandbox` to disable the startup sandbox.
+sandbox for each command. The active Python installation or virtual environment
+(including a UV `.venv`) is mounted read-only so manivelle can re-exec from any
+working directory. The project is writable, `/tmp` is a persistent bind so files
+survive between commands and runs, and `$HOME` is not mounted as a whole. API keys
+are removed from Bash subprocess environments. The network remains available. Use
+`--no-sandbox` to disable the startup sandbox.

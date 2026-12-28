@@ -68,13 +68,16 @@ class Bootstrap:
 
         `sys.executable`'s directory joins it, because the binary is not on
         `sys.path` — a venv installed outside the project would otherwise be
-        unable to exec its own interpreter. `base_prefix` covers the interpreter
-        proper, which `/usr` usually already has.
+        unable to exec its own interpreter. `sys.prefix` mounts the venv root as
+        well, including `pyvenv.cfg`, which Python needs to recognize the venv;
+        `base_prefix` covers the interpreter proper, which `/usr` usually already
+        has.
 
         Existing directories only — bwrap fails outright on a source path that
         is not there.
         """
-        entries = [sys.executable, sys.base_prefix, *sys.path]
+        executable = Path(sys.executable)
+        entries = [executable.parent, sys.prefix, sys.base_prefix, *sys.path]
         return list(dict.fromkeys(Path(entry).resolve() for entry in entries if entry and Path(entry).is_dir()))
 
     def argv(self) -> list[str]:
