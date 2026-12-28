@@ -7,7 +7,7 @@ Four groups, in the order data meets them:
     streamed chunk, carrying text, reasoning, a call fragment, or usage;
   - agent events: the `Event` union the UI consumes (`TextDelta`,
     `ReasoningDelta`, `ToolStarted`, `ToolFinished`, `Compacted`, `TurnDone`,
-    `Error`), i.e. deltas plus the agent's own milestones;
+    `Error`, `RetryScheduled`), i.e. deltas plus the agent's own milestones;
   - hooks: `ToolBlocked`, raised by a `tool_call` hook to veto a call.
 
 These are plain dataclasses with no behaviour beyond parsing and formatting
@@ -203,7 +203,17 @@ class Error:
     message: str
 
 
-Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error
+@dataclass(slots=True)
+class RetryScheduled:
+    """A transient model request failed and another attempt is about to run."""
+
+    attempt: int  # one-based retry number, not the initial request
+    max_attempts: int  # the retry budget, excluding the initial request
+    delay: float  # seconds to wait before the next request
+    message: str
+
+
+Event = TextDelta | ReasoningDelta | ToolStarted | ToolFinished | Compacted | TurnDone | Error | RetryScheduled
 
 
 class ToolError(TypeError):

@@ -14,6 +14,16 @@ compact_at = 0.85
 compact_keep = 6
 
 # Shell sandbox: the whole process re-execs into bubblewrap on Linux, with an
-# allowlist filesystem — the toolchain, the project (writable), nothing of $HOME.
-# `false` runs it as-is. The network stays available either way.
+# allowlist filesystem — the toolchain, the project (writable), persistent /tmp,
+# and nothing of $HOME. Bash commands inherit this view; no nested sandbox is
+# created per command. `false` runs it as-is. The network stays available.
 sandbox = true
+
+# Retry transient model failures and empty responses. Delays are in seconds;
+# max_retries excludes the initial request. CLI flags and MANIVELLE_* environment
+# variables override these values.
+[retry]
+enabled = true
+max_retries = 3
+base_delay = 2.0
+max_delay = 60.0

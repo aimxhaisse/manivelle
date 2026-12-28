@@ -26,8 +26,9 @@ runs from this repository.
 | Module | Responsibility |
 | --- | --- |
 | `src/manivelle/cli.py` | Argument parsing, configuration, provider/agent assembly, session selection, and plain frontends. |
-| `src/manivelle/agent.py` | Agent loop, system prompt, tool registry and hooks, token accounting, and context compaction. |
+| `src/manivelle/agent.py` | Agent loop, system prompt, tool registry and hooks, token accounting, retries, and context compaction. |
 | `src/manivelle/provider.py` | `Provider` protocol and the OpenAI-compatible HTTP/SSE implementation. |
+| `src/manivelle/retry.py` | Bounded retry policy and exponential backoff. |
 | `src/manivelle/types.py` | Shared tool-call, delta, usage, intent, and agent-event dataclasses. |
 | `src/manivelle/tools.py` | Pydantic-backed tool API, `ToolContext`, built-in `Bash`/`Read`/`Write`/`Edit`, and output limits. |
 | `src/manivelle/session.py` | Session documents, legacy log loading, message views, prompt history, and safe compaction cuts. |
@@ -36,7 +37,7 @@ runs from this repository.
 | `src/manivelle/motd.py` | Animated startup logo rendered as a transcript block. |
 | `src/manivelle/plugins.py` | Plugin loading and discovery, including async setup functions. |
 | `src/manivelle/bootstrap.py` | Whole-process bubblewrap re-exec and its mount allowlist. |
-| `src/manivelle/sandbox.py` | Bubblewrap policy for commands run by the `Bash` tool. |
+| `src/manivelle/sandbox.py` | Shared bubblewrap constants and the outer sandbox description. |
 | `src/manivelle/__init__.py` | Public package exports. |
 
 ## Core boundaries and invariants
@@ -45,6 +46,8 @@ runs from this repository.
 
 - `Provider.stream(messages, tools)` is an async iterator of `Delta` objects.
   Keep provider parsing separate from the agent loop and frontend rendering.
+  Transient provider failures and empty answers use the bounded retry policy;
+  permanent errors still become `Error` events.
 - `Agent` owns the session, tools, statistics, sandbox context, and system
   prompt. The system prompt combines `DEFAULT_SYSTEM`, the sandbox note, and any
   `AGENT.md` and `AGENTS.md` in the working directory.
@@ -60,7 +63,7 @@ runs from this repository.
 
 - Tools subclass `Tool[ArgsModel]` with a Pydantic argument model. Schemas are
   generated from that model, and arguments are validated before `run()`.
-- `ToolContext` supplies the working directory, sandbox policy, and path
+- `ToolContext` supplies the working directory, outer sandbox description, and path
   resolution. Relative paths resolve against the agent's working directory.
 - Built-in tool output is capped before it returns to the model.
 - `Intent` is display metadata derived from tool arguments. Transcript-only
@@ -102,13 +105,14 @@ runs from this repository.
 Sandboxing is an allowlist security boundary, not a best-effort cleanup step.
 
 - On Linux with `bwrap`, the bootstrap re-execs the whole harness into an
-  allowlisted filesystem. Commands from the `Bash` tool receive a nested sandbox
-  with the project as the writable directory.
-- The project is writable; other mounted paths are read-only. `$HOME` is not
-  mounted as a whole. Only required config and writable/disposable cache paths
-  are exposed.
+  allowlisted filesystem once at startup. Commands from the `Bash` tool inherit
+  that view directly; they do not receive a nested sandbox per invocation.
+- The project and `/tmp` are writable; `/tmp` is a persistent bind so files
+  survive between commands and runs. Other mounted paths are read-only, apart
+  from writable/disposable cache paths. `$HOME` is not mounted as a whole.
 - The network remains available. Do not disable it as part of sandboxing.
-- API keys belong to the harness and are unset for model-written shell commands.
+- API keys belong to the harness and are removed from model-written shell
+  command environments without starting another sandbox.
 - Without Linux/bubblewrap, or with `--no-sandbox`, the program runs unsandboxed
   and reports that state where appropriate.
 - Preserve the mount ordering and resolver/config exceptions when changing

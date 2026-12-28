@@ -2,7 +2,8 @@
 
 Loop per user message:
   1. append the message to the session
-  2. request a streamed assistant response (system prompt + branch + tools)
+  2. request a streamed assistant response (system prompt + branch + tools),
+     retrying transient failures and empty answers within a bounded policy
   3. record it; if it contains tool calls, run each and record results
   4. repeat while tool calls exist, otherwise the turn is done
 
@@ -16,6 +17,7 @@ in place, and `DEFAULT_SYSTEM`, extended at startup with any `AGENT.md` or
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -25,14 +27,17 @@ from pathlib import Path
 from typing import Any
 
 from .provider import Provider, ProviderError
+from .retry import RetryPolicy
 from .sandbox import Sandbox
 from .session import Session, SessionError, find_session
 from .tools import DEFAULT_TOOLS, Tool, ToolContext
 from .types import (
     Compacted,
+    Delta,
     Error,
     Event,
     ReasoningDelta,
+    RetryScheduled,
     TextDelta,
     ToolBlocked,
     ToolCall,
@@ -122,8 +127,10 @@ class Agent:
         compact_at: float = 0.85,
         compact_keep: int = 6,
         sandbox: bool = True,
+        retry: RetryPolicy | None = None,
     ) -> None:
         self.provider = provider
+        self.retry = retry if retry is not None else RetryPolicy()
         self.cwd = cwd or Path.cwd()
         self._sessions_dir = self.cwd / ".manivelle" / "sessions"
         self.session = session or Session.create(self._sessions_dir)
@@ -242,16 +249,31 @@ class Agent:
     async def chat(self, text: str) -> AsyncIterator[Event]:
         self.session.append({"role": "user", "content": text})
         while True:
-            if summary := await self._maybe_compact():
-                yield Compacted(summary)
+            try:
+                async for event in self._maybe_compact():
+                    yield event
+            except (ProviderError, OSError) as exc:
+                self.remember()
+                yield Error(str(exc) or type(exc).__name__)
+                return
             messages = [{"role": "system", "content": self.system}, *self.session.messages()]
             content = ""
             reasoning = ""
             calls: dict[int, ToolCall] = {}
-            self.stats.turns += 1
             usage_seen = False
             try:
-                async for delta in self.provider.stream(messages, self._tool_specs()):
+                async for item in self._stream_with_retry(messages, self._tool_specs(), count_turn=True):
+                    if isinstance(item, RetryScheduled):
+                        # A failed attempt may already have streamed deltas. Start
+                        # the next attempt with fresh accumulators; the UI closes
+                        # its partial block when it receives this event.
+                        content = ""
+                        reasoning = ""
+                        calls = {}
+                        usage_seen = False
+                        yield item
+                        continue
+                    delta = item
                     if delta.text:
                         content += delta.text
                         yield TextDelta(delta.text)
@@ -264,7 +286,8 @@ class Agent:
                     if delta.tool_call is not None:
                         self._apply_fragment(calls, delta.tool_call)
             except (ProviderError, OSError) as exc:
-                yield Error(str(exc))
+                self.remember()
+                yield Error(str(exc) or type(exc).__name__)
                 return
             if not usage_seen:  # provider gave no usage: estimate context size
                 self.stats.context_tokens = len(json.dumps(messages)) // 4
@@ -280,6 +303,49 @@ class Agent:
                 yield ToolStarted(call)
                 yield ToolFinished(call, result)
                 self.session.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+    async def _stream_with_retry(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        count_turn: bool = False,
+        empty_is_error: bool = True,
+    ) -> AsyncIterator[Delta | RetryScheduled]:
+        """Stream one logical request, repeating transient failed attempts.
+
+        Deltas are yielded as they arrive, so this does not sacrifice streaming.
+        A ``RetryScheduled`` item marks an attempt boundary: callers must discard
+        that attempt's accumulated output before consuming the next deltas.
+        """
+        max_retries = self.retry.max_retries if self.retry.enabled else 0
+        for attempt in range(max_retries + 1):
+            if count_turn:
+                self.stats.turns += 1
+                self._stats_dirty = True
+            answered = False
+            try:
+                async for delta in self.provider.stream(messages, tools):
+                    if delta.text.strip() or delta.tool_call is not None:
+                        answered = True
+                    yield delta
+                if empty_is_error and not answered:
+                    raise ProviderError("model returned an empty response", retryable=True)
+                return
+            except (ProviderError, OSError) as exc:
+                retryable = isinstance(exc, OSError) or (isinstance(exc, ProviderError) and exc.retryable)
+                if attempt >= max_retries or not retryable:
+                    raise
+                retry_number = attempt + 1
+                delay = self.retry.delay(retry_number, getattr(exc, "retry_after", None))
+                self.remember()  # preserve usage and attempt accounting before sleeping
+                yield RetryScheduled(
+                    attempt=retry_number,
+                    max_attempts=max_retries,
+                    delay=delay,
+                    message=str(exc) or type(exc).__name__,
+                )
+                await asyncio.sleep(delay)
 
     def _account_logged(self, call: ToolCall) -> None:
         """Put one call's account into the entry that logged it.
@@ -346,20 +412,21 @@ class Agent:
             "reasoning": reasoning or None,  # logged for the transcript, never sent back
         }
 
-    async def _maybe_compact(self) -> str | None:
-        """Summarize old history when the context grows past compact_at * window.
+    async def _maybe_compact(self) -> AsyncIterator[Compacted | RetryScheduled]:
+        """Yield compaction events when the context grows past its threshold.
 
         The window is the live view (`session.messages()`, which collapses
         everything before the newest summary), so the cut is measured against
         what the model would actually be sent. Nothing is summarized twice: the
         existing summary is carried into the new one rather than re-fed as if it
-        were more conversation.
+        were more conversation. Transient compaction requests use the same retry
+        policy, but an empty summary still leaves the history untouched.
         """
         if not self.context_window or self.stats.context_tokens < self.context_window * self.compact_at:
-            return None
+            return
         messages = self.session.messages()
         if len(messages) <= self.compact_keep:
-            return None
+            return
         old = messages[: -self.compact_keep]
         # `messages()` leads with the newest summary. Label it, so the model
         # reads it as prior context rather than as conversation to summarize
@@ -369,23 +436,28 @@ class Agent:
             lines[0] = f"[Already summarized] {lines[0].partition(': ')[2]}"
         transcript = "\n".join(lines)
         summary = ""
-        async for delta in self.provider.stream(
+        async for item in self._stream_with_retry(
             [
                 {"role": "system", "content": COMPACTION_PROMPT},
                 {"role": "user", "content": transcript},
             ],
             [],
+            empty_is_error=False,
         ):
-            if delta.usage is not None:
-                self._record_usage(delta.usage)
-            summary += delta.text
+            if isinstance(item, RetryScheduled):
+                summary = ""  # discard any partial summary from the failed attempt
+                yield item
+                continue
+            if item.usage is not None:
+                self._record_usage(item.usage)
+            summary += item.text
         summary = summary.strip()
         if not summary:  # an empty summary would replace real history with nothing
-            return None
+            return
         self.session.append({"role": "summary", "content": summary})
         self.stats.context_tokens = 0  # re-measured on the next request
         self.remember()
-        return summary
+        yield Compacted(summary)
 
     async def _run_tool(self, call: ToolCall) -> str:
         if replacement := await self._emit_tool_call(call):

@@ -3,6 +3,7 @@
 from .agent import DEFAULT_SYSTEM, Agent
 from .plugins import discover, discover_async, load_plugin, setup_plugin
 from .provider import OpenAIProvider, Provider, ProviderError
+from .retry import RetryPolicy
 from .session import Session
 from .tools import Bash, Edit, Read, Tool, ToolContext, Write
 from .types import (
@@ -11,6 +12,7 @@ from .types import (
     Event,
     Intent,
     ReasoningDelta,
+    RetryScheduled,
     TextDelta,
     ToolBlocked,
     ToolCall,
@@ -36,6 +38,8 @@ __all__ = [
     "ProviderError",
     "Read",
     "ReasoningDelta",
+    "RetryPolicy",
+    "RetryScheduled",
     "Session",
     "TextDelta",
     "Tool",

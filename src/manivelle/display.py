@@ -37,7 +37,7 @@ from rich.text import Text
 from .agent import Agent
 from .session import Session, SessionError, latest_session, list_sessions
 from .tools import ACCOUNT_FIELD, one_line
-from .types import Intent, ToolCall
+from .types import Intent, RetryScheduled, ToolCall
 
 MAX_RESULT_LINES = 50  # the default preview of a tool output, before the "… more" marker
 METER_WIDTH = 10  # cells of the context meter's bar
@@ -236,6 +236,13 @@ def resume_latest(agent: Agent) -> Session:
     if session is None:
         raise SessionError("no sessions to resume")
     return agent.adopt_session(session)
+
+
+def format_retry(event: RetryScheduled) -> str:
+    """One line describing a scheduled model-request retry."""
+    detail = one_line(event.message)
+    suffix = f": {detail}" if detail else ""
+    return f"retry {event.attempt}/{event.max_attempts} in {event.delay:g}s{suffix}"
 
 
 def format_call(call: ToolCall) -> str:

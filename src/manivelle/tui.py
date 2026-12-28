@@ -51,6 +51,7 @@ from .display import (
     ctx_meter,
     details_of,
     format_call,
+    format_retry,
     is_error_result,
     result_lines,
     resume_latest,
@@ -64,6 +65,7 @@ from .types import (
     Compacted,
     Error,
     ReasoningDelta,
+    RetryScheduled,
     TextDelta,
     ToolCall,
     ToolFinished,
@@ -604,6 +606,10 @@ class ManivelleApp(App[None]):
                     block.set(result)
             case Compacted(summary=summary):
                 await self._notice(f"… context compacted ({len(summary)}-char summary)")
+            case RetryScheduled():
+                # Close the failed attempt's partial streaming blocks, then show
+                # the backoff notice before the next attempt starts.
+                await self._notice(format_retry(event), "notice")
             case Error(message=message):
                 await self._notice(f"✗ {message}", "error")
             case TurnDone():

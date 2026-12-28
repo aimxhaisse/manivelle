@@ -14,6 +14,9 @@ from manivelle import (
     DEFAULT_SYSTEM,
     Agent,
     Delta,
+    Error,
+    RetryPolicy,
+    RetryScheduled,
     Session,
     TextDelta,
     ToolBlocked,
@@ -56,13 +59,18 @@ class SilentEcho(Tool[QuietArgs]):
 class FakeProvider:
     """Yields a scripted sequence of deltas, one list per model request."""
 
-    def __init__(self, script: list[list[Delta]]) -> None:
+    def __init__(self, script: list[Any]) -> None:
         self.script = script
         self.requests: list[list[dict[str, Any]]] = []
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
         self.requests.append(messages)
-        for delta in self.script.pop(0):
+        response = self.script.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        for delta in response:
+            if isinstance(delta, Exception):
+                raise delta
             yield delta
 
 
@@ -129,7 +137,7 @@ def _echo_call(name: str = "echo", text: str = "hey", account: dict[str, str] | 
 def test_a_call_travels_with_the_account_it_came_with(tmp_path: Path) -> None:
     """The model says what the call is for; the tool reads the argument that
     account names into `value`, so the transcript shows the model's own words."""
-    provider = FakeProvider([[_echo_call(), Delta(text="ok")], []])
+    provider = FakeProvider([[_echo_call(), Delta(text="ok")], [Delta(text="done")]])
     agent = make_agent(tmp_path, provider)
     events = collect(agent, "go")
     started = next(e for e in events if isinstance(e, ToolStarted))
@@ -138,7 +146,7 @@ def test_a_call_travels_with_the_account_it_came_with(tmp_path: Path) -> None:
 
 def test_a_call_without_an_account_falls_back_to_the_tool(tmp_path: Path) -> None:
     """Not every model fills the field in; the tool's own declaration is there."""
-    provider = FakeProvider([[_tc(0, "c1", "silent_echo", '{"text": "hey"}'), Delta(text="ok")], []])
+    provider = FakeProvider([[_tc(0, "c1", "silent_echo", '{"text": "hey"}'), Delta(text="ok")], [Delta(text="done")]])
     agent = make_agent(tmp_path, provider, tools=[SilentEcho()])
     collect(agent, "go")
     logged = agent.session.entries[1].message["tool_calls"][0]
@@ -147,7 +155,7 @@ def test_a_call_without_an_account_falls_back_to_the_tool(tmp_path: Path) -> Non
 
 def test_the_intent_is_logged_and_never_sent_back(tmp_path: Path) -> None:
     """It is for the reader, not the model: the log keeps it, the request drops it."""
-    provider = FakeProvider([[_echo_call(), Delta(text="ok")], []])
+    provider = FakeProvider([[_echo_call(), Delta(text="ok")], [Delta(text="done")]])
     agent = make_agent(tmp_path, provider)
     collect(agent, "go")
     logged = agent.session.entries[1].message["tool_calls"][0]
@@ -557,10 +565,125 @@ def test_the_working_directory_context_files_join_the_system_prompt(tmp_path: Pa
     assert "this should be ignored" not in make_agent(tmp_path, provider, sandbox=False).system
 
 
-def test_the_sandbox_tells_the_model_where_it_may_write(tmp_path: Path) -> None:
+def test_the_sandbox_tells_the_model_where_it_may_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A model that keeps writing to a read-only path needs to know why, so the
     mount view goes into the system prompt — and stays out of it when off."""
+    monkeypatch.setenv("MANIVELLE_SANDBOXED", "1")
     provider = FakeProvider([[Delta(text="ok")]])
     assert "# Sandbox" in make_agent(tmp_path, provider).system
     assert str(tmp_path) in make_agent(tmp_path, provider).system
     assert "# Sandbox" not in make_agent(tmp_path, provider, sandbox=False).system
+
+
+def test_a_transient_stream_failure_is_retried_without_logging_the_partial_answer(tmp_path: Path) -> None:
+    from manivelle.provider import ProviderError
+
+    provider = FakeProvider(
+        [
+            [Delta(text="partial"), ProviderError("HTTP 503: busy", status=503)],
+            [Delta(text="done")],
+        ]
+    )
+    agent = make_agent(tmp_path, provider, retry=RetryPolicy(max_retries=1, base_delay=0, max_delay=0))
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 2
+    scheduled = [event for event in events if isinstance(event, RetryScheduled)]
+    assert len(scheduled) == 1 and scheduled[0].attempt == 1
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["partial", "done"]
+    assistant = [message for message in agent.session.messages() if message["role"] == "assistant"]
+    assert [message["content"] for message in assistant] == ["done"]
+
+
+def test_a_non_retryable_http_error_is_not_retried(tmp_path: Path) -> None:
+    from manivelle.provider import ProviderError
+
+    provider = FakeProvider([ProviderError("HTTP 401: unauthorized", status=401), [Delta(text="unused")]])
+    agent = make_agent(tmp_path, provider)
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 1
+    assert isinstance(events[-1], Error)
+    assert not any(isinstance(event, RetryScheduled) for event in events)
+
+
+def test_retry_budget_is_bounded_and_the_final_error_is_emitted(tmp_path: Path) -> None:
+    from manivelle.provider import ProviderError
+
+    provider = FakeProvider([ProviderError("HTTP 503: busy", status=503) for _ in range(3)])
+    agent = make_agent(tmp_path, provider, retry=RetryPolicy(max_retries=2, base_delay=0, max_delay=0))
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 3
+    assert len([event for event in events if isinstance(event, RetryScheduled)]) == 2
+    assert isinstance(events[-1], Error)
+
+
+def test_an_empty_response_is_retried(tmp_path: Path) -> None:
+    provider = FakeProvider([[], [Delta(text="done")]])
+    agent = make_agent(tmp_path, provider, retry=RetryPolicy(max_retries=1, base_delay=0, max_delay=0))
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 2
+    scheduled = next(event for event in events if isinstance(event, RetryScheduled))
+    assert "empty response" in scheduled.message
+    assert isinstance(events[-1], TurnDone)
+    assert agent.session.messages()[-1]["content"] == "done"
+
+
+def test_an_empty_response_is_an_error_after_the_retry_budget(tmp_path: Path) -> None:
+    provider = FakeProvider([[], []])
+    agent = make_agent(tmp_path, provider, retry=RetryPolicy(max_retries=1, base_delay=0, max_delay=0))
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 2
+    assert isinstance(events[-1], Error)
+    assert "empty response" in events[-1].message
+    assert [message["role"] for message in agent.session.messages()] == ["user"]
+
+
+def test_a_retry_after_a_tool_result_does_not_rerun_the_tool(tmp_path: Path) -> None:
+    from manivelle.provider import ProviderError
+
+    provider = FakeProvider(
+        [
+            [_echo_call()],
+            ProviderError("HTTP 503: busy", status=503),
+            [Delta(text="done")],
+        ]
+    )
+    agent = make_agent(tmp_path, provider, retry=RetryPolicy(max_retries=1, base_delay=0, max_delay=0))
+    events = collect(agent, "go")
+
+    assert len(provider.requests) == 3
+    assert len([event for event in events if isinstance(event, ToolFinished)]) == 1
+    assert [message["role"] for message in agent.session.messages()] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_compaction_retries_and_discards_partial_summary_output(tmp_path: Path) -> None:
+    from manivelle.provider import ProviderError
+
+    provider = FakeProvider(
+        [
+            [Delta(text="first")],
+            [Delta(text="partial"), ProviderError("HTTP 503: busy", status=503)],
+            [Delta(text="summary")],
+            [Delta(text="continued")],
+        ]
+    )
+    agent = make_agent(
+        tmp_path,
+        provider,
+        context_window=10_000,
+        compact_at=0.5,
+        compact_keep=2,
+        retry=RetryPolicy(max_retries=1, base_delay=0, max_delay=0),
+    )
+    collect(agent, "one")
+    agent.stats.context_tokens = 9_000
+    events = collect(agent, "again")
+
+    assert any(isinstance(event, RetryScheduled) for event in events)
+    compacted = next(event for event in events if isinstance(event, Compacted))
+    assert compacted.summary == "summary"
+    assert agent.session.summary() == "summary"

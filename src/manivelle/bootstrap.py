@@ -7,7 +7,7 @@ itself under `bwrap` as its first act, so the agent loop, the provider's HTTP
 calls, the tools, and the shell commands are all inside one mount view.
 
 The view is an allowlist, not a read-only copy of the machine: the interpreter
-and toolchain, the project, and the one config file. `$HOME` is not mounted, so
+and toolchain, the project, persistent `/tmp`, and the one config file. `$HOME` is not mounted, so
 a secret nobody thought to hide is not merely unreadable — it does not exist.
 
 The re-exec is what makes this work without knowing where the code lives. It
@@ -27,19 +27,17 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .sandbox import BWRAP, CACHEDIRS, CONFIG, SYSTEM, resolver
-
-SANDBOXED_ENV = "MANIVELLE_SANDBOXED"  # set inside the sandbox; its presence ends the bootstrap
+from .sandbox import BWRAP, CACHEDIRS, CONFIG, SANDBOXED_ENV, SYSTEM, resolver
 
 
 @dataclass(slots=True)
 class Bootstrap:
     """How this run got sandboxed, and how to do it again.
 
-    `writable` is the project — the only directory the harness may change, since
-    its sessions live there. `network` is deliberately not a field: the harness
-    has to reach the LLM, so the outer sandbox always shares the host network,
-    and `Bash` nests a second one with its own policy instead.
+    `writable` is the project, where sessions live; `/tmp` is also a persistent
+    writable scratch bind. `network` is deliberately not a field: the harness
+    has to reach the LLM, so the outer sandbox always shares the host network.
+    Bash commands inherit this same view rather than nesting another sandbox.
     """
 
     cwd: Path
@@ -92,14 +90,13 @@ class Bootstrap:
         package the same way it already did, so the install layout stays the
         caller's problem and not ours.
         """
-        argv = [
-            BWRAP,
-            *SYSTEM,  # the interpreter and toolchain; the same allowlist a command gets
-            "--tmpfs", "/tmp",  # scratch space, thrown away when the run ends
-        ]
+        argv = [BWRAP, *SYSTEM]  # the interpreter and toolchain; the same allowlist a command gets
         for directory in self.code_dirs():  # where this install lives, read-only
             argv += ["--ro-bind", str(directory), str(directory)]
         argv += [
+            # After code mounts, so an install under /tmp cannot make scratch
+            # read-only; before the project bind, so a project under /tmp wins.
+            "--bind", "/tmp", "/tmp",  # persistent scratch space across commands and runs
             "--bind", str(self.cwd), str(self.cwd),  # the project, writable: sessions live here
             "--dev", "/dev",
             "--proc", "/proc",

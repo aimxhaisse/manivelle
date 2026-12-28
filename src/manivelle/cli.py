@@ -35,6 +35,7 @@ from .display import (
     Spinner,
     details_of,
     format_call,
+    format_retry,
     is_error_result,
     print_sessions,
     result_lines,
@@ -45,8 +46,18 @@ from .display import (
 )
 from .plugins import discover, load_plugin
 from .provider import OpenAIProvider, ProviderError
+from .retry import RetryPolicy
 from .session import Session, SessionError, SessionInfo, latest_session, list_sessions
-from .types import Compacted, Error, ReasoningDelta, TextDelta, ToolError, ToolFinished, ToolStarted
+from .types import (
+    Compacted,
+    Error,
+    ReasoningDelta,
+    RetryScheduled,
+    TextDelta,
+    ToolError,
+    ToolFinished,
+    ToolStarted,
+)
 
 DEFAULT_CONFIG_PATH = Path("~/.config/manivelle/config.toml")
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0", None)
@@ -83,6 +94,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="run the whole process under bubblewrap, re-execing into it (default: on Linux where bwrap is installed)",
     )
+    parser.add_argument(
+        "--retry",
+        dest="retry_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="retry transient model failures and empty responses (default: on)",
+    )
+    parser.add_argument("--max-retries", type=int, default=None, help="maximum retries per model request")
+    parser.add_argument("--retry-base-delay", type=float, default=None, help="initial retry delay in seconds")
+    parser.add_argument("--retry-max-delay", type=float, default=None, help="maximum retry delay in seconds")
     return parser
 
 
@@ -131,6 +152,44 @@ def resolve_flag(args: argparse.Namespace, cfg: dict[str, Any], name: str, env_v
     return bool(cfg.get(name, default))
 
 
+def resolve_retry(args: argparse.Namespace, cfg: dict[str, Any]) -> RetryPolicy:
+    """Resolve retry settings with the same precedence as other options."""
+    settings = cfg.get("retry", {})
+    if isinstance(settings, bool):
+        settings = {"enabled": settings}
+    if not isinstance(settings, dict):
+        settings = {}
+
+    enabled = getattr(args, "retry_enabled", None)
+    if enabled is None:
+        from_env = os.environ.get("MANIVELLE_RETRY")
+        if from_env is not None:
+            enabled = from_env.strip().lower() not in ("0", "false", "no", "")
+        else:
+            enabled = bool(settings.get("enabled", True))
+
+    def number(name: str, env_var: str, key: str, default: int | float) -> int | float:
+        value = getattr(args, name, None)
+        if value is not None:
+            return value
+        from_env = os.environ.get(env_var)
+        raw = from_env if from_env is not None else settings.get(key, default)
+        try:
+            return type(default)(raw)
+        except (TypeError, ValueError):
+            sys.exit(f"manivelle: invalid {env_var if from_env is not None else key}: {raw!r}")
+
+    try:
+        return RetryPolicy(
+            enabled=bool(enabled),
+            max_retries=int(number("max_retries", "MANIVELLE_MAX_RETRIES", "max_retries", 3)),
+            base_delay=float(number("retry_base_delay", "MANIVELLE_RETRY_BASE_DELAY", "base_delay", 2.0)),
+            max_delay=float(number("retry_max_delay", "MANIVELLE_RETRY_MAX_DELAY", "max_delay", 60.0)),
+        )
+    except ValueError as exc:
+        sys.exit(f"manivelle: invalid retry settings: {exc}")
+
+
 def sessions_dir() -> Path:
     """Where this project keeps its session documents."""
     return Path.cwd() / ".manivelle" / "sessions"
@@ -167,6 +226,7 @@ def make_agent(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> A
         compact_at=cfg.get("compact_at", 0.85),
         compact_keep=cfg.get("compact_keep", 6),
         sandbox=resolve_flag(args, cfg, "sandbox", "MANIVELLE_SANDBOX", True),
+        retry=resolve_retry(args, cfg),
     )
     resolve_session(args, agent)
     for extension in args.extension:
@@ -186,6 +246,8 @@ async def run_prompt(agent: Agent, prompt: str) -> None:
                 sys.stdout.write(event.text)
             elif isinstance(event, ToolStarted):
                 print(f"⚙ {event.call.name} {format_call(event.call)}".rstrip(), file=sys.stderr)
+            elif isinstance(event, (RetryScheduled, Error)):
+                print_event(event)
     finally:
         await spinner.stop()
     print()
@@ -213,6 +275,8 @@ def print_event(event: object, tools: dict[str, Any] | None = None) -> None:
             print(line)
     elif isinstance(event, Compacted):
         print(f"{DIM}… context compacted{RESET}")
+    elif isinstance(event, RetryScheduled):
+        print(f"{DIM}{format_retry(event)}{RESET}", file=sys.stderr)
     elif isinstance(event, Error):
         print(f"{RED}error: {event.message}{RESET}", file=sys.stderr)
 

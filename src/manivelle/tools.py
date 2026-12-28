@@ -13,10 +13,10 @@ place of the raw trace — so a session can be read without replaying its output
 
 Contents: `ToolContext` (the cwd, the sandbox policy, and path resolution a tool
 gets besides its arguments), the `Tool` base class (spec generation, validation,
-`run`), and the built-ins a coding agent needs (`Bash` — which runs under
-`sandbox.Sandbox` where the OS allows it — `Read`, `Write`, `Edit`, collected in
-`DEFAULT_TOOLS`). Tool output is capped at `MAX_OUTPUT` characters before it goes
-back to the model.
+`run`), and the built-ins a coding agent needs (`Bash` — which inherits the
+harness's startup sandbox rather than creating a nested one — `Read`, `Write`,
+`Edit`, collected in `DEFAULT_TOOLS`). Tool output is capped at `MAX_OUTPUT`
+characters before it goes back to the model.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from typing import Annotated, Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, BeforeValidator, Field, WithJsonSchema
 
-from .sandbox import Sandbox
+from .sandbox import HIDDEN_ENV, Sandbox
 from .types import Intent, ToolCall
 
 MAX_OUTPUT = 50_000  # characters of tool output fed back to the model
@@ -63,7 +63,7 @@ ArgsT = TypeVar("ArgsT", bound=BaseModel)
 class ToolContext:
     """What a tool gets besides its arguments.
 
-    `sandbox` is the policy `Bash` runs its command under (`Sandbox`, from
+    `sandbox` describes the outer view inherited by `Bash` (`Sandbox`, from
     `sandbox.py`); the other tools ignore it, and `resolve` stays plain path math
     — what a relative path means is a separate question from what exists.
     """
@@ -209,15 +209,20 @@ class Bash(Tool[BashArgs]):
 
     async def run(self, args: BashArgs, ctx: ToolContext) -> str:
         argv = ctx.sandbox.argv(args.command)
+        # The harness needs these keys for provider requests, but model-written
+        # commands must not inherit them. Scrub the environment directly rather
+        # than starting another sandbox just to unset two variables.
+        env = {key: value for key, value in os.environ.items() if key not in HIDDEN_ENV}
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=ctx.cwd,
+                env=env,
                 start_new_session=True,  # its own process group, so the timeout can kill it all
             )
-        except OSError as exc:  # a missing interpreter, or bwrap refusing the namespace
+        except OSError as exc:  # a missing shell or an inability to spawn the command
             return f"Error: {exc}"
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=args.timeout)

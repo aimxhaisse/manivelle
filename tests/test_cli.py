@@ -273,6 +273,28 @@ def test_an_id_is_never_asked_about(monkeypatch: pytest.MonkeyPatch) -> None:
         assert cli.pick_for(_args("--resume", "abc123"), cli.sessions_dir()) is None
 
 
+def test_retry_settings_follow_cli_environment_config_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    args = _args("--max-retries", "7")
+    monkeypatch.setenv("MANIVELLE_RETRY", "false")
+    monkeypatch.setenv("MANIVELLE_MAX_RETRIES", "4")
+    monkeypatch.setenv("MANIVELLE_RETRY_BASE_DELAY", "3")
+    policy = cli.resolve_retry(
+        args,
+        {"retry": {"enabled": True, "max_retries": 2, "base_delay": 1, "max_delay": 9}},
+    )
+    assert not policy.enabled
+    assert policy.max_retries == 7  # CLI beats the environment
+    assert policy.base_delay == 3  # environment beats the config file
+    assert policy.max_delay == 9  # config file is the fallback
+
+
+def test_retry_event_is_formatted_for_plain_modes(capsys: pytest.CaptureFixture[str]) -> None:
+    from manivelle.types import RetryScheduled
+
+    cli.print_event(RetryScheduled(attempt=1, max_attempts=3, delay=2, message="busy"))
+    assert "retry 1/3 in 2s: busy" in _plain(capsys.readouterr().err)
+
+
 def test_no_resume_flag_needs_no_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         monkeypatch.setattr(cli, "choose_session", lambda infos: pytest.fail("should not ask"))

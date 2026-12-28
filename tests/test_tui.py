@@ -25,7 +25,7 @@ from manivelle.tui import (
     PromptHistory,
     SessionPicker,
 )
-from manivelle.types import Delta, Intent, ToolCall, ToolCallDelta
+from manivelle.types import Delta, Intent, RetryScheduled, ToolCall, ToolCallDelta
 
 
 class FakeProvider:
@@ -285,6 +285,18 @@ async def test_an_error_is_shown_whether_the_block_is_open_or_not() -> None:
             tool = await app._add_tool_call(ToolCall(id="c9", name="echo", arguments='{"text": "x"}'))
             tool.set("Error: boom")
             assert "Error: boom" in _block_text(tool)
+
+
+async def test_retry_notice_closes_partial_output_and_explains_the_backoff() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        app = ManivelleApp(_agent(Path(tmp), []))
+        async with app.run_test(size=(80, 24)):
+            await app._stream_assistant("partial")
+            await app._on_event(RetryScheduled(attempt=1, max_attempts=3, delay=2, message="busy"))
+            assert _blocks(app, "assistant")[0].text == "partial"
+            notices = _blocks(app, "notice")
+            assert len(notices) == 1
+            assert "retry 1/3 in 2s: busy" in notices[0].source
 
 
 async def test_history_up_down_in_the_app() -> None:

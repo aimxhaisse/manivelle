@@ -44,16 +44,28 @@ def test_the_marker_ends_the_recursion(tmp_path: Path, monkeypatch: pytest.Monke
     assert not Bootstrap(tmp_path).available()
 
 
-def test_the_project_is_writable_and_nothing_else_is_mounted(tmp_path: Path) -> None:
-    """An allowlist: the project is the only writable thing, and `/` is never bound.
+def test_the_project_is_writable_and_the_root_is_not_mounted(tmp_path: Path) -> None:
+    """The project and persistent scratch space are writable; `/` is never bound.
 
     Binding `/` read-only would put the whole filesystem back — the thing this
     policy exists to keep out.
     """
     argv = Bootstrap(tmp_path).argv()
-    assert ["--ro-bind", "/", "/"] not in [argv[i : i + 3] for i in range(len(argv) - 2)]
-    assert argv[argv.index("--bind") : argv.index("--bind") + 3] == ["--bind", str(tmp_path), str(tmp_path)]
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert ["--ro-bind", "/", "/"] not in pairs
+    assert ["--bind", str(tmp_path), str(tmp_path)] in pairs
+    assert ["--bind", "/tmp", "/tmp"] in pairs
+    assert ["--tmpfs", "/tmp"] not in pairs
     assert "--dev" in argv and "--proc" in argv  # and the terminal still works inside
+
+
+def test_tmp_stays_writable_when_an_install_lives_under_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "path", ["/tmp"])
+    argv = Bootstrap(tmp_path).argv()
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    assert pairs.index(["--bind", "/tmp", "/tmp"]) > pairs.index(["--ro-bind", "/tmp", "/tmp"])
 
 
 def test_the_venv_is_locked_inside_the_writable_project(tmp_path: Path) -> None:
@@ -139,8 +151,8 @@ def test_a_reexeced_process_is_inside_the_sandbox(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
-def test_the_network_is_open_at_both_levels(tmp_path: Path) -> None:
-    """Neither the harness nor its commands have the network cut off.
+def test_the_network_is_open_to_the_harness_and_its_commands(tmp_path: Path) -> None:
+    """The shared sandbox does not cut off the harness or its commands.
 
     The harness needs it to reach the model, and the commands need it for `git`,
     `pip`, and the checks the model runs on its own work.
