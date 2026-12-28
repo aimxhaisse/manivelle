@@ -37,3 +37,56 @@ install:
 clean:
     rm -rf .pytest_cache .ruff_cache dist
     find . -name __pycache__ -type d -not -path "./.venv/*" -exec rm -rf {} +
+
+# Run checks and build/validate release artifacts without publishing them.
+release-build:
+    just check
+    rm -rf dist
+    uv build
+    uvx --from twine==7.0.0 twine check dist/*
+
+# Set the project version from the tag, build, upload to PyPI, tag, and push.
+release tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    tag="{{tag}}"
+    status="$(git status --porcelain)"
+    if [[ -n "$status" ]]; then
+        echo "error: commit or stash all changes before releasing" >&2
+        exit 1
+    fi
+    if [[ "$(git branch --show-current)" != "main" ]]; then
+        echo "error: releases must run from main" >&2
+        exit 1
+    fi
+    if ! git check-ref-format "refs/tags/$tag"; then
+        echo "error: invalid git tag: $tag" >&2
+        exit 1
+    fi
+    if [[ "$tag" != v* || "$tag" == "v" ]]; then
+        echo "error: release tag must be v followed by a version" >&2
+        exit 1
+    fi
+    version="${tag#v}"
+    if git show-ref --verify --quiet "refs/tags/$tag"; then
+        echo "error: local tag already exists: $tag" >&2
+        exit 1
+    fi
+    remote_tag="$(git ls-remote --tags origin "refs/tags/$tag")"
+    if [[ -n "$remote_tag" ]]; then
+        echo "error: remote tag already exists: $tag" >&2
+        exit 1
+    fi
+
+    uv version "$version" --no-sync
+    if ! git diff --quiet -- pyproject.toml uv.lock; then
+        git add pyproject.toml uv.lock
+        git commit -m "release $tag"
+    fi
+
+    just release-build
+    uvx --from twine==7.0.0 twine upload dist/*
+    git tag -a "$tag" -m "$tag" HEAD
+    git push origin main
+    git push origin "refs/tags/$tag"
