@@ -94,6 +94,11 @@ class Bootstrap:
         caller's problem and not ours.
         """
         argv = [BWRAP, *SYSTEM]  # the interpreter and toolchain; the same allowlist a command gets
+        # Cache tmpfs mounts must come first. pipx and uv tool installs live
+        # below ~/.local/share; mounting that directory afterwards would hide
+        # sys.executable and make bwrap fail before it can re-exec Python.
+        for name in CACHEDIRS:  # `uv` will not run against a read-only cache
+            argv += ["--tmpfs", str(Path.home() / name)]
         for directory in self.code_dirs():  # where this install lives, read-only
             argv += ["--ro-bind", str(directory), str(directory)]
         argv += [
@@ -110,8 +115,6 @@ class Bootstrap:
         venv = self.cwd / ".venv"
         if venv.is_dir():
             argv += ["--ro-bind", str(venv), str(venv)]
-        for name in CACHEDIRS:  # `uv` will not run against a read-only cache
-            argv += ["--tmpfs", str(Path.home() / name)]
         argv += resolver()  # name resolution, with no /etc to read it from
         config = Path.home() / CONFIG
         if config.is_file():  # the harness's own config, and nothing else under $HOME

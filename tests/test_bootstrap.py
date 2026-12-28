@@ -169,6 +169,39 @@ def test_the_caches_are_writable_for_the_process_too(tmp_path: Path) -> None:
         assert str(Path.home() / name) in argv
 
 
+def test_cache_tmpfs_does_not_hide_an_install_below_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pipx installs live below ~/.local/share, which is also a tmpfs cache.
+
+    The cache mount must be earlier in the argv: a later tmpfs would hide the
+    interpreter (and its venv) before bwrap gets a chance to execute it.
+    """
+    home = tmp_path / "home"
+    venv = home / ".local" / "share" / "pipx" / "venvs" / "manivelle"
+    (venv / "bin").mkdir(parents=True)
+    site_packages = venv / "lib" / "python3.12" / "site-packages"
+    site_packages.mkdir(parents=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(sys, "executable", str(venv / "bin" / "python"))
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(sys, "path", [str(site_packages)])
+
+    argv = Bootstrap(project).argv()
+
+    def mount_index(mount: list[str]) -> int:
+        return next(
+            i for i in range(len(argv) - len(mount) + 1) if argv[i : i + len(mount)] == mount
+        )
+
+    cache = ["--tmpfs", str(home / ".local" / "share")]
+    executable_dir = ["--ro-bind", str(venv / "bin"), str(venv / "bin")]
+    assert mount_index(cache) < mount_index(executable_dir)
+
+
 def test_the_install_is_mounted_wherever_it_lives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The sandbox must be able to run the code, whatever layout it is in.
 
