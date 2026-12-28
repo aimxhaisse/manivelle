@@ -16,6 +16,11 @@ default:
 # Lint the sources (rules live in pyproject.toml; this passes today).
 lint:
     {{ uv }} ruff check {{ sources }}
+    just ci-lint
+
+# Lint GitHub Actions workflows with zizmor.
+ci-lint:
+    uvx --from zizmor==1.33.1 zizmor .github/workflows/*.yml
 
 # Rewrite fixable lint violations, then format the sources.
 fix:
@@ -45,7 +50,7 @@ release-build:
     uv build
     uvx --from twine==7.0.0 twine check dist/*
 
-# Set the project version from the tag, build, upload to PyPI, tag, and push.
+# Locally set the version, commit, validate, tag, and push; CI publishes via OIDC.
 release tag:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -82,11 +87,10 @@ release tag:
     uv version "$version" --no-sync
     if ! git diff --quiet -- pyproject.toml uv.lock; then
         git add pyproject.toml uv.lock
-        git commit -m "release $tag"
+        git commit -m "feat: release $tag"
     fi
 
     just release-build
-    uvx --from twine==7.0.0 twine upload dist/*
     git tag -a "$tag" -m "$tag" HEAD
     git push origin main
     git push origin "refs/tags/$tag"
