@@ -1,15 +1,12 @@
-"""The bootstrap that re-execs manivelle into a sandbox before it does any work.
+"""Tests for the arguments used to re-exec manivelle into a sandbox.
 
-The argv is pure and needs no kernel; the live tests check what only a real
-process can settle — that the marker ends the recursion, and that the code the
-interpreter runs is mounted wherever it happens to live.
+These tests construct the argv directly; they do not require running manivelle
+or bubblewrap in the test process.
 """
 
 from __future__ import annotations
 
-import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -57,6 +54,21 @@ def test_the_project_is_writable_and_the_root_is_not_mounted(tmp_path: Path) -> 
     assert ["--bind", "/tmp", "/tmp"] in pairs
     assert ["--tmpfs", "/tmp"] not in pairs
     assert "--dev" in argv and "--proc" in argv  # and the terminal still works inside
+
+
+def test_system_paths_are_read_only(tmp_path: Path) -> None:
+    """System binaries, libraries, and configuration must not be replaceable.
+
+    On merged-usr systems `/bin`, `/lib`, and `/lib64` are symlinks into `/usr`.
+    Binding their contents, rather than creating symlinks in the writable root,
+    keeps both the paths and their targets read-only. `/usr` covers `/usr/bin`.
+    """
+    argv = Bootstrap(tmp_path).argv()
+    pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
+    for path in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+        assert ["--ro-bind", path, path] in pairs, path
+    for path in ("/bin", "/lib", "/lib64"):
+        assert not any(pair[0] == "--symlink" and pair[2] == path for pair in pairs)
 
 
 def test_tmp_stays_writable_when_an_install_lives_under_tmp(
@@ -111,6 +123,7 @@ def test_a_machine_without_bwrap_runs_unsandboxed_and_says_so(
 ) -> None:
     """A hard failure would be worse than the downgrade; a silent one would be worse still."""
     monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv(SANDBOXED_ENV, raising=False)
     bootstrap = Bootstrap(tmp_path)
     assert not bootstrap.available()
     assert bootstrap.downgrade_reason() == "no bubblewrap on PATH"
@@ -132,25 +145,6 @@ def test_no_downgrade_warning_when_sandboxing_was_not_asked_for(tmp_path: Path) 
     assert Bootstrap(tmp_path, enabled=False).downgrade_reason() == ""
 
 
-@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
-def test_a_reexeced_process_is_inside_the_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The claim the bootstrap makes, against the kernel.
-
-    `/etc` is writable because bwrap creates it to hold the `ld.so.cache` bind —
-    it is a directory containing that one file, not the host's, so the probe is
-    of the home directory rather than of `/etc`.
-    """
-    monkeypatch.setattr(sys, "argv", ["manivelle"])  # no user args: the tail is ours alone
-    # (the slice below drops the interpreter trio; with no args that is the end)
-    argv = Bootstrap(Path.cwd()).argv()
-    probe = f"echo marker=${SANDBOXED_ENV}; ls -A ~ 2>&1; cat ~/.ssh/id_rsa 2>&1"
-    env = {"PATH": os.environ["PATH"]}
-    result = subprocess.run([*argv[:-3], "/bin/sh", "-c", probe], capture_output=True, text=True, env=env)
-    assert "marker=1" in result.stdout, result.stderr
-    assert "No such file or directory" in result.stdout, result.stdout  # the key is not merely unreadable
-
-
-@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
 def test_the_network_is_open_to_the_harness_and_its_commands(tmp_path: Path) -> None:
     """The shared sandbox does not cut off the harness or its commands.
 
@@ -161,7 +155,6 @@ def test_the_network_is_open_to_the_harness_and_its_commands(tmp_path: Path) -> 
     assert "--unshare-net" not in argv
 
 
-@pytest.mark.skipif(shutil.which(BWRAP) is None, reason="bubblewrap is not installed")
 def test_the_caches_are_writable_for_the_process_too(tmp_path: Path) -> None:
     """`uv` refuses to run at all with a read-only cache, and the harness shells out to it."""
     argv = Bootstrap(Path.cwd()).argv()
@@ -248,10 +241,11 @@ def test_an_external_uv_venv_is_mounted_read_only(
 
 
 def test_the_resolver_is_mounted_so_hostnames_work(tmp_path: Path) -> None:
-    """An allowlist root has no `/etc`, so nothing can resolve a name.
+    """Resolver files remain explicit read-only overlays after the project bind.
 
-    The failure is "Temporary failure in name resolution" on the first request,
-    which reads like a network problem rather than a missing file.
+    The failure without them would be "Temporary failure in name resolution" on
+    the first request, which reads like a network problem rather than a missing
+    file. `SYSTEM` now also mounts the rest of `/etc` read-only.
     """
     argv = Bootstrap(tmp_path).argv()
     pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]

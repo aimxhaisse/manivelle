@@ -7,7 +7,8 @@ itself under `bwrap` as its first act, so the agent loop, the provider's HTTP
 calls, the tools, and the shell commands are all inside one mount view.
 
 The view is an allowlist, not a read-only copy of the machine: the interpreter
-and toolchain, the project, persistent `/tmp`, and the one config file. `$HOME` is not mounted, so
+and toolchain, the project, persistent `/tmp`, and the one config file. System
+binaries, libraries, and `/etc` are mounted read-only. `$HOME` is not mounted, so
 a secret nobody thought to hide is not merely unreadable — it does not exist.
 
 The re-exec is what makes this work without knowing where the code lives. It
@@ -84,10 +85,11 @@ class Bootstrap:
         """The `bwrap` invocation that re-runs this process, marker included.
 
         An allowlist, not a read-only copy of the machine: the interpreter, the
-        code it runs, the project, and the one config file exist. `$HOME` is not
-        mounted, so a secret that was never listed is not merely unreadable — it
-        is not there. A deny-list of `.ssh` and friends would fail by omission,
-        and the omissions are silent.
+        code it runs, the project, and the one config file exist. System binaries,
+        libraries, and `/etc` are read-only. `$HOME` is not mounted, so a secret
+        that was never listed is not merely unreadable — it is not there. A
+        deny-list of `.ssh` and friends would fail by omission, and the omissions
+        are silent.
 
         `-m manivelle.cli` rather than a path: the interpreter resolves the
         package the same way it already did, so the install layout stays the
@@ -115,7 +117,7 @@ class Bootstrap:
         venv = self.cwd / ".venv"
         if venv.is_dir():
             argv += ["--ro-bind", str(venv), str(venv)]
-        argv += resolver()  # name resolution, with no /etc to read it from
+        argv += resolver()  # keep the resolver's explicit overlays after the project bind
         config = Path.home() / CONFIG
         if config.is_file():  # the harness's own config, and nothing else under $HOME
             argv += ["--ro-bind-try", str(config), str(config)]

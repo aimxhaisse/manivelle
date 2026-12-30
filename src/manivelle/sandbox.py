@@ -7,10 +7,11 @@ the mount constants used by the bootstrap and the small `Sandbox` value object
 used for the model-facing note and subprocess compatibility.
 
 The view contains the interpreter and toolchain, the code this install is made
-of, the project (writable), a persistent `/tmp`, and the resolver's files.
-`$HOME` is not mounted as a whole. The network remains available to the harness
-and its commands. API keys stay in the harness environment and are removed from
-the Bash subprocess environment.
+of, the project (writable), a persistent `/tmp`, and the system configuration.
+The system binaries, libraries, and `/etc` are read-only. `$HOME` is not mounted
+as a whole. The network remains available to the harness and its commands. API
+keys stay in the harness environment and are removed from the Bash subprocess
+environment.
 """
 
 from __future__ import annotations
@@ -31,23 +32,26 @@ CACHEDIRS = (".cache", ".local/share")
 # the user's. An allowlist rather than a read-only root, so that a secret nobody
 # thought to hide is absent rather than merely unreadable — a deny-list fails by
 # omission, and the omissions are silent.
-# `/bin`, `/lib`, `/lib64` are symlinks into `usr` on a merged-usr distro; without
-# them bwrap cannot exec the command at all, which is the first thing that fails.
+# Binding `/usr` makes `/usr/bin` and the rest of the toolchain read-only.
+# `/bin`, `/lib`, and `/lib64` are symlinks into `usr` on a merged-usr distro.
+# Bind their contents instead of creating symlinks in the writable sandbox root:
+# otherwise a command could replace one of those symlinks even though its target
+# is read-only. The explicit `/etc` bind likewise makes the whole directory
+# read-only rather than just the linker cache file below.
 SYSTEM = (
     "--ro-bind", "/usr", "/usr",
-    "--symlink", "usr/bin", "/bin",
-    "--symlink", "usr/lib", "/lib",
-    "--symlink", "usr/lib64", "/lib64",
+    "--ro-bind", "/bin", "/bin",
+    "--ro-bind", "/lib", "/lib",
+    "--ro-bind", "/lib64", "/lib64",
+    "--ro-bind", "/etc", "/etc",
     "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",  # the dynamic linker's index
 )
-# The resolver's configuration, mounted per file when it exists (see `resolver`).
-#
-# Without these the harness cannot reach a hostname at all — "Temporary failure
-# in name resolution" — because an allowlist root has no `/etc` to read them
-# from. `/etc/hosts` matters more than it looks: omit it and a name that is only
-# in hosts resolves to whatever DNS says instead, which is a wrong answer rather
-# than a failure. `resolv.conf` is often a symlink (systemd-resolved), and bwrap
-# binds the contents it points at, so the target need not be in the allowlist.
+# The resolver's configuration is still mounted per file when it exists (see
+# `resolver`), after the project bind as before. `/etc/hosts` matters more than
+# it looks: omit it and a name that is only in hosts resolves to whatever DNS says
+# instead, which is a wrong answer rather than a failure. `resolv.conf` is often
+# a symlink (systemd-resolved), and bwrap binds the contents it points at, so the
+# target need not be in the allowlist.
 RESOLVER = ("/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts")
 
 
