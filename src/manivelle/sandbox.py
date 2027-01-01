@@ -50,14 +50,22 @@ SYSTEM = (
 # `resolver`), after the project bind as before. `/etc/hosts` matters more than
 # it looks: omit it and a name that is only in hosts resolves to whatever DNS says
 # instead, which is a wrong answer rather than a failure. `resolv.conf` is often
-# a symlink (systemd-resolved), and bwrap binds the contents it points at, so the
-# target need not be in the allowlist.
+# a symlink (systemd-resolved). Mount its target at the target's own path: after
+# the `/etc` bind, bwrap cannot mount over the symlink destination itself.
 RESOLVER = ("/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts")
 
 
 def resolver() -> list[str]:
     """The `bwrap` arguments mounting the resolver, for whichever files exist here."""
-    return [part for path in RESOLVER if Path(path).exists() for part in ("--ro-bind-try", path, path)]
+    argv: list[str] = []
+    for name in RESOLVER:
+        path = Path(name)
+        if not path.exists():
+            continue
+        target = path.resolve()
+        destination = target if path.is_symlink() else path
+        argv += ["--ro-bind-try", str(target), str(destination)]
+    return argv
 # The harness's own config: the one file under $HOME the run needs, and the only
 # reason any part of $HOME is mounted at all.
 CONFIG = ".config/manivelle/config.toml"

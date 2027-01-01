@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from manivelle.bootstrap import SANDBOXED_ENV, Bootstrap
-from manivelle.sandbox import BWRAP, CACHEDIRS, CONFIG
+from manivelle.sandbox import BWRAP, CACHEDIRS, CONFIG, resolver
 
 
 def test_the_bootstrap_reexecs_the_same_interpreter_on_the_same_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,10 +245,26 @@ def test_the_resolver_is_mounted_so_hostnames_work(tmp_path: Path) -> None:
 
     The failure without them would be "Temporary failure in name resolution" on
     the first request, which reads like a network problem rather than a missing
-    file. `SYSTEM` now also mounts the rest of `/etc` read-only.
+    file. `SYSTEM` now also mounts the rest of `/etc` read-only. A symlinked
+    resolver file is mounted at its target, not over the symlink destination.
     """
     argv = Bootstrap(tmp_path).argv()
     pairs = [argv[i : i + 3] for i in range(len(argv) - 2)]
-    for path in ("/etc/resolv.conf", "/etc/hosts"):
-        if Path(path).exists():
-            assert ["--ro-bind-try", path, path] in pairs, path
+    for name in ("/etc/resolv.conf", "/etc/hosts"):
+        path = Path(name)
+        if path.exists():
+            target = path.resolve()
+            destination = target if path.is_symlink() else path
+            assert ["--ro-bind-try", str(target), str(destination)] in pairs, name
+
+
+def test_a_symlinked_resolver_file_is_mounted_at_its_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "resolved.conf"
+    target.write_text("nameserver 192.0.2.1\n")
+    link = tmp_path / "resolv.conf"
+    link.symlink_to(target)
+    monkeypatch.setattr("manivelle.sandbox.RESOLVER", (str(link),))
+
+    assert resolver() == ["--ro-bind-try", str(target), str(target)]
